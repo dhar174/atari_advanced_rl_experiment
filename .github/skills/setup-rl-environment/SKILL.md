@@ -56,7 +56,7 @@ pip install autorom
 # SB3-Contrib (extra algorithms: QRDQN, RecurrentPPO, TQC, TRPO)
 pip install sb3-contrib>=2.0.0
 
-# Hyperparameter optimisation
+# Hyperparameter optimization
 pip install optuna optuna-dashboard
 
 # Visualisation and utilities

@@ -2,7 +2,7 @@
 name: evaluate-rl-agent
 description: >
   Evaluate a trained Stable-Baselines3 RL agent on Atari: compute mean/std episode
-  reward, human-normalised score, record gameplay video, generate a results report,
+  reward, human-normalized score, record gameplay video, generate a results report,
   and compare multiple model checkpoints side-by-side.
 license: MIT
 ---
@@ -11,7 +11,7 @@ license: MIT
 
 ## Overview
 
-Systematically evaluate a trained Stable-Baselines3 agent on an Atari (or any Gymnasium) environment. This skill covers standard evaluation protocols, human-normalised score computation, video recording, checkpoint comparison, and saving a structured results report.
+Systematically evaluate a trained Stable-Baselines3 agent on an Atari (or any Gymnasium) environment. This skill covers standard evaluation protocols, human-normalized score computation, video recording, checkpoint comparison, and saving a structured results report.
 
 ---
 
@@ -87,8 +87,8 @@ RANDOM_SCORES: dict[str, float] = {
 }
 
 
-def human_normalised_score(game: str, agent_score: float) -> Optional[float]:
-    """Compute human-normalised score (HNS) as a percentage."""
+def human_normalized_score(game: str, agent_score: float) -> Optional[float]:
+    """Compute human-normalized score (HNS) as a percentage."""
     if game not in HUMAN_SCORES or game not in RANDOM_SCORES:
         return None
     human = HUMAN_SCORES[game]
@@ -132,7 +132,7 @@ def evaluate_model(
 
     mean_reward = float(np.mean(episode_rewards))
     std_reward = float(np.std(episode_rewards))
-    hns = human_normalised_score(game, mean_reward)
+    hns = human_normalized_score(game, mean_reward)
 
     return {
         "model_path": model_path,
@@ -143,7 +143,7 @@ def evaluate_model(
         "min_reward": float(np.min(episode_rewards)),
         "max_reward": float(np.max(episode_rewards)),
         "mean_episode_length": float(np.mean(episode_lengths)),
-        "human_normalised_score": hns,
+        "human_normalized_score": hns,
         "episode_rewards": episode_rewards,
     }
 
@@ -151,8 +151,8 @@ def evaluate_model(
 if __name__ == "__main__":
     results = evaluate_model("models/best/best_model", game="Breakout", n_episodes=30)
     print(f"Mean reward: {results['mean_reward']:.2f} ± {results['std_reward']:.2f}")
-    if results["human_normalised_score"] is not None:
-        print(f"Human-normalised score: {results['human_normalised_score']:.1f}%")
+    if results["human_normalized_score"] is not None:
+        print(f"Human-normalized score: {results['human_normalized_score']:.1f}%")
 
     Path("results").mkdir(exist_ok=True)
     with open("results/evaluation.json", "w") as f:
@@ -293,7 +293,7 @@ if __name__ == "__main__":
 | Stochastic | `deterministic=False` | Assessing policy entropy / robustness |
 | No-op starts | `noop_max=30` (default in `AtariPreprocessing`) | DeepMind paper protocol |
 | Sticky actions | `repeat_action_probability=0.25` | ALE2 / modern benchmark |
-| Human-normalised | See `human_normalised_score()` | Cross-game comparison |
+| Human-normalized | See `human_normalized_score()` | Cross-game comparison |
 
 ---
 
@@ -304,5 +304,5 @@ if __name__ == "__main__":
 - [ ] Using `deterministic=True` for benchmark reporting
 - [ ] Frame stacking applied to eval env (same as training env)
 - [ ] Results saved to a structured format (JSON / CSV)
-- [ ] Human-normalised score computed if comparing to literature
+- [ ] Human-normalized score computed if comparing to literature
 - [ ] Video recorded for qualitative assessment

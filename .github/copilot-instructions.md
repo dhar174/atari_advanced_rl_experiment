@@ -4,6 +4,14 @@
 
 This repository contains a custom Atari-playing reinforcement learning agent built with PyTorch, Stable-Baselines3, and OpenAI Gymnasium. The goal is to experiment with advanced RL techniques — including custom neural network architectures, reward shaping, and algorithm modifications — to push performance on Atari benchmark games.
 
+## Experimental Research Guardrails
+
+- Treat the repository as an **experimental research codebase**, not a generic production app.
+- Preserve the intent of existing experimental architectures, ablations, reward designs, and algorithmic choices unless the user explicitly asks to replace them.
+- Do **not** simplify a deliberately complex research design just to make it more efficient, more conventional, or easier to maintain.
+- When improving code, optimize **within** the architecture's research goals and theoretical motivation.
+- If a design seems unusual, assume it may be intentional for experimentation; document trade-offs and proposed alternatives instead of silently flattening it into a standard baseline.
+
 ---
 
 ## Stack & Key Libraries
@@ -91,6 +99,6 @@ This repository contains a custom Atari-playing reinforcement learning agent bui
 
 - **Forgetting frame stacking** — Atari policies typically need 4 stacked frames.
 - **Mixing `gym` and `gymnasium`** — use only `gymnasium`; SB3 ≥ 2.0 requires it.
-- **Running without `VecNormalize`** for continuous action spaces** — normalize observations and rewards.
+- **Running without `VecNormalize` for continuous action spaces** — normalize observations and rewards.
 - **Saving only the policy weights** — save the full model with `model.save()` so hyperparams are preserved.
 - **Training without an eval callback** — always monitor reward on a held-out eval env.

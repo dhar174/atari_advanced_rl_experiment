@@ -7,7 +7,7 @@ description: >
 license: MIT
 ---
 
-# Visualise RL Training
+# Visualize RL Training
 
 ## Overview
 
@@ -53,13 +53,12 @@ tensorboard --logdir_spec \
 ```python
 """custom_logger_callback.py — log extra metrics to TensorBoard."""
 import torch
-import numpy as np
 from stable_baselines3.common.callbacks import BaseCallback
 
 
 class DetailedMetricsCallback(BaseCallback):
     """
-    Log Q-value statistics, gradient norms, and exploration metrics
+    Log Q-value statistics, policy parameter norms, and exploration metrics
     to TensorBoard at regular intervals.
     """
 
@@ -86,13 +85,12 @@ class DetailedMetricsCallback(BaseCallback):
                     self.logger.record("debug/q_value_min", q_values.min().item())
                     self.logger.record("debug/q_value_std", q_values.std().item())
 
-        # ── Gradient norms ────────────────────────────────────────────────
+        # ── Policy parameter norm (valid during callbacks) ───────────────
         total_norm = 0.0
         for p in self.model.policy.parameters():
-            if p.grad is not None:
-                total_norm += p.grad.data.norm(2).item() ** 2
+            total_norm += p.data.norm(2).item() ** 2
         total_norm = total_norm ** 0.5
-        self.logger.record("debug/grad_norm", total_norm)
+        self.logger.record("debug/param_norm", total_norm)
 
         # ── Exploration rate (DQN) ────────────────────────────────────────
         if hasattr(self.model, "exploration_rate"):

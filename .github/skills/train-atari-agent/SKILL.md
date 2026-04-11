@@ -80,10 +80,11 @@ if torch.cuda.is_available():
 
 # ── Environments ──────────────────────────────────────────────────────────────
 env = make_atari_env(f"ALE/{GAME}-v5", n_envs=N_ENVS, seed=SEED)
-env = VecFrameStack(env, n_stack=4)
 env = VecMonitor(env)
+env = VecFrameStack(env, n_stack=4)
 
 eval_env = make_atari_env(f"ALE/{GAME}-v5", n_envs=1, seed=SEED + 1000)
+eval_env = VecMonitor(eval_env)
 eval_env = VecFrameStack(eval_env, n_stack=4)
 
 # ── Directories ───────────────────────────────────────────────────────────────
@@ -105,7 +106,7 @@ ckpt_cb = CheckpointCallback(
     save_freq=max(500_000 // N_ENVS, 1),
     save_path=str(MODEL_DIR / "checkpoints"),
     name_prefix=f"{ALGORITHM.lower()}_{GAME.lower()}",
-    save_replay_buffer=False,
+    save_replay_buffer=ALGORITHM == "DQN",
     verbose=1,
 )
 
@@ -170,9 +171,10 @@ print("Training complete.")
 ```python
 from stable_baselines3 import DQN
 from stable_baselines3.common.env_util import make_atari_env
-from stable_baselines3.common.vec_env import VecFrameStack
+from stable_baselines3.common.vec_env import VecFrameStack, VecMonitor
 
 env = make_atari_env("ALE/Breakout-v5", n_envs=8, seed=42)
+env = VecMonitor(env)
 env = VecFrameStack(env, n_stack=4)
 
 # Load and resume
@@ -181,7 +183,8 @@ model = DQN.load(
     env=env,
     device="auto",
 )
-# Restore replay buffer for smooth continuation
+# Restore replay buffer for smooth continuation (available because the
+# checkpoint callback above uses save_replay_buffer=ALGORITHM == "DQN")
 model.load_replay_buffer("models/checkpoints/dqn_breakout_replay_buffer_5000000_steps")
 
 model.learn(

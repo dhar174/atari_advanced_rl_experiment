@@ -48,6 +48,26 @@ N_JOBS             = 1          # increase if running on multiple cores/GPUs
 SEED               = 42
 
 
+class TrialEvalCallback(EvalCallback):
+    """SB3-compatible evaluation callback that reports metrics back to Optuna."""
+
+    def __init__(self, eval_env, trial: optuna.Trial, *args, **kwargs) -> None:
+        super().__init__(eval_env, *args, **kwargs)
+        self.trial = trial
+        self.eval_idx = 0
+        self.is_pruned = False
+
+    def _on_step(self) -> bool:
+        continue_training = super()._on_step()
+        if self.eval_freq > 0 and self.n_calls % self.eval_freq == 0:
+            self.eval_idx += 1
+            self.trial.report(self.last_mean_reward, step=self.eval_idx)
+            if self.trial.should_prune():
+                self.is_pruned = True
+                return False
+        return continue_training
+
+
 def sample_dqn_params(trial: optuna.Trial) -> dict:
     """Define the DQN hyperparameter search space."""
     return {
@@ -74,10 +94,9 @@ def objective(trial: optuna.Trial) -> float:
     eval_env = make_atari_env(f"ALE/{GAME}-v5", n_envs=1, seed=SEED + 1)
     eval_env = VecFrameStack(eval_env, n_stack=4)
 
-    pruning_callback = optuna.integration.PyTorchLightningPruningCallback  # use custom below
-
-    eval_cb = EvalCallback(
+    eval_cb = TrialEvalCallback(
         eval_env,
+        trial,
         eval_freq=max(EVAL_FREQ // 4, 1),
         n_eval_episodes=N_EVAL_EPISODES,
         deterministic=True,
@@ -95,10 +114,14 @@ def objective(trial: optuna.Trial) -> float:
             **params,
         )
         model.learn(N_TIMESTEPS, callback=eval_cb, reset_num_timesteps=True)
+        if eval_cb.is_pruned:
+            raise optuna.TrialPruned()
 
         mean_reward, _ = evaluate_policy(
             model, eval_env, n_eval_episodes=N_EVAL_EPISODES, deterministic=True
         )
+    except optuna.TrialPruned:
+        raise
     except Exception as e:
         print(f"Trial {trial.number} failed: {e}")
         mean_reward = float("-inf")
@@ -172,32 +195,35 @@ def sample_ppo_params(trial: optuna.Trial) -> dict:
 
 ---
 
-## Visualise Optuna Study Results
+## Visualize Optuna Study Results
 
 ```python
-"""plot_optuna.py — visualise hyperparameter importance and contours."""
+"""plot_optuna.py — export Optuna visualizations as self-contained HTML files."""
+from pathlib import Path
+
 import optuna
 import optuna.visualization as vis
-import matplotlib.pyplot as plt
 
 study = optuna.load_study(
     study_name="dqn_breakout",
     storage="sqlite:///optuna_breakout.db",
 )
 
+Path("results").mkdir(parents=True, exist_ok=True)
+
 # Parallel coordinate plot (shows parameter interactions)
 fig = vis.plot_parallel_coordinate(study)
-fig.write_image("results/optuna_parallel.png")
+fig.write_html("results/optuna_parallel.html")
 
 # Hyperparameter importances
 fig = vis.plot_param_importances(study)
-fig.write_image("results/optuna_importances.png")
+fig.write_html("results/optuna_importances.html")
 
 # Optimisation history
 fig = vis.plot_optimization_history(study)
-fig.write_image("results/optuna_history.png")
+fig.write_html("results/optuna_history.html")
 
-print("Plots saved to results/")
+print("HTML plots saved to results/")
 ```
 
 ```bash
