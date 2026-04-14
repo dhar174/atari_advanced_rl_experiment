@@ -88,7 +88,7 @@ class DetailedMetricsCallback(BaseCallback):
         # ── Policy parameter norm (valid during callbacks) ───────────────
         total_norm = 0.0
         for p in self.model.policy.parameters():
-            total_norm += p.data.norm(2).item() ** 2
+            total_norm += p.detach().norm(2).item() ** 2
         total_norm = total_norm ** 0.5
         self.logger.record("debug/param_norm", total_norm)
 
