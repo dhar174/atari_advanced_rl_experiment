@@ -52,8 +52,8 @@ env = make_atari_env(
     seed=42,
     env_kwargs={"repeat_action_probability": 0.0},  # deterministic ALE
 )
+env = VecMonitor(env)  # records episode rewards and lengths before frame stacking
 env = VecFrameStack(env, n_stack=4)
-env = VecMonitor(env)  # records episode rewards and lengths
 
 # Separate evaluation environment (single env, no frame-skip tricks)
 eval_env = make_atari_env("ALE/Breakout-v5", n_envs=1, seed=0)
