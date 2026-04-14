@@ -124,8 +124,8 @@ torch.manual_seed(SEED)
 
 # ── Environments ─────────────────────────────────────────────────────────────
 env = make_atari_env(f"ALE/{GAME}-v5", n_envs=N_ENVS, seed=SEED)
-env = VecFrameStack(env, n_stack=4)
 env = VecMonitor(env)
+env = VecFrameStack(env, n_stack=4)
 
 eval_env = make_atari_env(f"ALE/{GAME}-v5", n_envs=1, seed=SEED + 1)
 eval_env = VecFrameStack(eval_env, n_stack=4)
