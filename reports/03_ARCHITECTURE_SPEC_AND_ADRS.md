@@ -50,7 +50,8 @@ flowchart TD
   D --> G[Calibrated short-horizon search]
   Q --> G
   G --> T[Detached planning teacher]
-  T --> L
+  D --> U[Optimizer and explicit target update]
+  T --> U
   L --> U[Optimizer and explicit target update]
   P --> U
   U --> A

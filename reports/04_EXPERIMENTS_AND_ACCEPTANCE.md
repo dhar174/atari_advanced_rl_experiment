@@ -43,7 +43,7 @@ Use toy environments and small tensors before Atari. These tests target real fai
 | Memory causality | Long-context attention/SSM branch with reset masks | No future or prior-episode information reaches a prediction; streaming and replay states agree | R19 |
 | Checkpoint roundtrip | Save all supported states; resume next update on same fixed batch | Parameters, optimizer, counters, RNG and replay semantics match; exact simulator resume claimed only if tested | R05 |
 
-**Pass condition:** the full P1 agent completes these owning tests and a short toy-task learning run. A passing forward pass alone is insufficient. Preserve unsuccessful test evidence until corrected; distinguish unsupported optional modes from supported configurations.
+**Pass condition:** the full P1 agent passes the listed tests and completes a short toy-task learning run. A passing forward pass alone is insufficient. Preserve unsuccessful test evidence until corrected; distinguish unsupported optional modes from supported configurations.
 
 ## Gate 2 — Establish resource feasibility and numerics
 
