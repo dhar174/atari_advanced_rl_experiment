@@ -289,6 +289,9 @@ def plot_q_distribution(model_path: str, game: str, n_samples: int = 1000) -> No
     plt.ylabel("Count")
     plt.title(f"Q-value Distribution — {game}")
     plt.tight_layout()
+    from pathlib import Path
+
+    Path("results").mkdir(parents=True, exist_ok=True)
     plt.savefig(f"results/{game.lower()}_q_distribution.png", dpi=150)
     plt.show()
     env.close()
