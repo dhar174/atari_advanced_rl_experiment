@@ -86,6 +86,7 @@ env = make_atari_env(
     n_envs=N_ENVS,
     seed=42,
     vec_env_cls=SubprocVecEnv,   # true parallelism via subprocesses
+    env_kwargs={"frameskip": 1},
 )
 env = VecMonitor(env)
 env = VecFrameStack(env, n_stack=4)
