@@ -253,7 +253,13 @@ def compare_checkpoints(
         match = re.search(r"_(\d+)_steps", ckpt.stem)
         step = int(match.group(1)) if match else 0
 
-        eval_env = make_atari_env(f"ALE/{game}-v5", n_envs=1, seed=0)
+        eval_env = make_atari_env(
+            f"ALE/{game}-v5",
+            n_envs=1,
+            seed=0,
+            env_kwargs={"frameskip": 1},
+            wrapper_kwargs={"clip_reward": False, "terminal_on_life_loss": False},
+        )
         eval_env = VecFrameStack(eval_env, n_stack=4)
 
         model = DQN.load(str(ckpt), device="auto")
