@@ -51,6 +51,7 @@ This repository contains a custom Atari-playing reinforcement learning agent bui
 ### Gymnasium / Atari
 - Always apply the standard Atari preprocessing wrappers unless intentionally testing raw observations:
   - `AtariWrapper` (SB3) or equivalent `NoopResetEnv → MaxAndSkipEnv → EpisodicLifeEnv → FireResetEnv → WarpFrame → ClipRewardEnv` chain.
+  - When wrapping an `ALE/<game>-v5` environment, construct the base environment with `frameskip=1` so frame skipping is applied exactly once.
 - Specify `render_mode="rgb_array"` during evaluation for video capture.
 - Use `gymnasium.make("ALE/<game>-v5")` (ALE interface) rather than the deprecated `gym` package.
 
