@@ -105,7 +105,13 @@ def evaluate_model(
     seed: int = 0,
 ) -> dict:
     model = DQN.load(model_path, device="auto")
-    env = make_atari_env(f"ALE/{game}-v5", n_envs=1, seed=seed)
+    env = make_atari_env(
+        f"ALE/{game}-v5",
+        n_envs=1,
+        seed=seed,
+        env_kwargs={"frameskip": 1},
+        wrapper_kwargs={"clip_reward": False, "terminal_on_life_loss": False},
+    )
     env = VecFrameStack(env, n_stack=4)
 
     episode_rewards: list[float] = []
