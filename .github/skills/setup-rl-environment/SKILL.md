@@ -174,7 +174,7 @@ pytest-cov>=4.1.0
 ```toml
 [build-system]
 requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "atari_advanced_rl_experiment"
