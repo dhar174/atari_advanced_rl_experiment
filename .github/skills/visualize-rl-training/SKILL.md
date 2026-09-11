@@ -263,7 +263,9 @@ from stable_baselines3.common.vec_env import VecFrameStack
 
 
 def plot_q_distribution(model_path: str, game: str, n_samples: int = 1000) -> None:
-    env = make_atari_env(f"ALE/{game}-v5", n_envs=1, seed=0)
+    env = make_atari_env(
+        f"ALE/{game}-v5", n_envs=1, seed=0, env_kwargs={"frameskip": 1}
+    )
     env = VecFrameStack(env, n_stack=4)
     model = DQN.load(model_path, env=env, device="auto")
 
