@@ -272,7 +272,7 @@ def plot_q_distribution(model_path: str, game: str, n_samples: int = 1000) -> No
 
     for _ in range(n_samples):
         with torch.no_grad():
-            obs_tensor = torch.FloatTensor(obs).to(model.device) / 255.0
+            obs_tensor = torch.as_tensor(obs, device=model.device)
             q_vals = model.q_net(obs_tensor)
             q_values_list.append(q_vals.cpu().numpy().flatten())
         action, _ = model.predict(obs, deterministic=True)
