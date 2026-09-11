@@ -78,7 +78,7 @@ class DetailedMetricsCallback(BaseCallback):
                     replay_data = self.model.replay_buffer.sample(
                         self.model.batch_size, env=self.model._vec_normalize_env
                     )
-                    obs = replay_data.observations.float() / 255.0
+                    obs = replay_data.observations
                     q_values = self.model.q_net(obs)
                     self.logger.record("debug/q_value_mean", q_values.mean().item())
                     self.logger.record("debug/q_value_max", q_values.max().item())
