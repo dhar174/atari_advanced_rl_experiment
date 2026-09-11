@@ -301,7 +301,7 @@ def plot_q_distribution(model_path: str, game: str, n_samples: int = 1000) -> No
 - [ ] TensorBoard running during training (`tensorboard --logdir ./tb_logs/`)
 - [ ] `ep_rew_mean` increasing in TensorBoard
 - [ ] `train/loss` is finite (not NaN)
-- [ ] Custom metrics callback added (Q-values, grad norms, exploration rate)
+- [ ] Custom metrics callback added (Q-values, parameter norms, exploration rate)
 - [ ] Post-training reward curve saved to `results/`
 - [ ] Comparison plot generated if running multiple algorithms
 - [ ] Q-value distribution checked for divergence
