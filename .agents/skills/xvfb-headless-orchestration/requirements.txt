@@ -1,0 +1,7 @@
+Core virtual display wrapper
+
+PyVirtualDisplay>=3.0
+
+Note: Requires system level installation of xvfb
+
+Ubuntu/Debian: sudo apt-get install xvfb

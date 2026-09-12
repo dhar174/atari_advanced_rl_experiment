@@ -1,0 +1,5 @@
+Core Environment & Atari Emulationgymnasium>=0.28.1
+gymnasium[atari]>=0.28.1
+gymnasium[accept-rom-license]>=0.28.1
+ale-py>=0.8.1
+AutoROM>=0.6.1RL Framework (Provides standard Atari Wrappers)stable-baselines3>=2.0.0

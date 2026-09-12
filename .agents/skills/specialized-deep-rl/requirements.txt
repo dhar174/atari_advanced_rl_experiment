@@ -1,0 +1,8 @@
+Core Machine Learning Backend
+
+torch>=2.0.0
+numpy>=1.26.0
+
+Optional but recommended for efficient replay buffers
+
+tensordict>=0.2.0

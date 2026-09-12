@@ -1,0 +1,2 @@
+Core Scientific Computing
+numpy>=1.26.0

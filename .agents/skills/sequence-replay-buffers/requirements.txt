@@ -1,0 +1,7 @@
+Core Array computing
+
+numpy>=1.26.0
+
+PyTorch for optional Tensor-backed buffers
+
+torch>=2.0.0
