@@ -90,6 +90,9 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
             raise RuntimeError("training did not reach the requested horizon with an optimizer update")
         if any(not p.isfinite().all().item() for net in (model.q_net, model.q_net_target) for p in net.parameters()):
             raise FloatingPointError("nonfinite checkpoint parameters")
+        if tensorboard:
+            # SB3 ordinarily dumps on episode boundaries, which short runs may never reach.
+            logger.dump(step=model.num_timesteps)
         checkpoint = save_checkpoint(model, run.path / "checkpoint.zip")
     finally:
         try:

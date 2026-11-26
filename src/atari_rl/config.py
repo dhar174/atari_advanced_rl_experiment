@@ -26,6 +26,8 @@ def validate_protocol(protocol: dict) -> None:
         raise ValueError("the reference requires four 84x84 frames and the minimal action set")
     if not 0 <= protocol["sticky_probability"] <= 1:
         raise ValueError("invalid sticky-action probability")
+    if type(protocol["noop_max"]) is not int or protocol["noop_max"] < 0:
+        raise ValueError("noop_max must be a nonnegative integer")
 
 
 def load_config(path: str | Path, protocol: str, budget: str) -> dict:
@@ -41,7 +43,13 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     if data["model"]["use_rnn"]:
         raise ValueError("the reference profile is feedforward; recurrent integration is tracked separately")
     values = data["budget"][budget]
-    if not 0 <= values["learning_starts"] < values["decisions"] or values["buffer_size"] < data["dqn"]["batch_size"]:
+    frequency = data["dqn"]["train_freq"]
+    if type(frequency) is not int or frequency < 1:
+        raise ValueError("train_freq must be a positive integer number of decisions")
+    decisions = values["decisions"]
+    if type(decisions) is not int or decisions < 1 or decisions % frequency:
+        raise ValueError("decisions must be a positive integer multiple of train_freq")
+    if not 0 <= values["learning_starts"] < decisions or values["buffer_size"] < data["dqn"]["batch_size"]:
         raise ValueError("invalid training budget")
     return {
         "schema_version": 1, "protocol_name": protocol, "budget_name": budget,

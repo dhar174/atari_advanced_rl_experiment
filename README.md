@@ -30,7 +30,9 @@ uv run --frozen python -m atari_rl run --config configs/assault.toml --protocol 
 uv run --frozen python -m atari_rl run --config configs/assault.toml --protocol modern --budget smoke --seed 42 --output runs/gate0-modern-1
 ```
 
-Both use the same pinned Assault ROM. The legacy registration uses no sticky actions, while modern ALE uses 0.25. Neither is a claim of exact historical reproduction. The original longer training budget is selectable as `--budget reference`. The short smoke budget does not measure learning quality. Evaluation measures unclipped extrinsic return without ending episodes at life loss. It records whether the episode ended at game over or at the protocol time limit. The evaluator pools only frames from the current action repeat, so a short final repeat cannot return stale frames. Training keeps the notebook's pinned SB3 wrapper.
+Both use the same pinned Assault ROM. The legacy registration uses no sticky actions, while modern ALE uses 0.25. Neither is a claim of exact historical reproduction. The original longer training budget is selectable as `--budget reference`. The short smoke budget does not measure learning quality. Custom decision horizons must be multiples of `train_freq`, and `noop_max = 0` disables random no-op starts in both phases.
+
+Training keeps SB3's reward clipping and life-loss termination. Evaluation measures unclipped extrinsic return without ending episodes at life loss, and records whether the episode ended at game over or the protocol time limit. Both phases pool only frames from the current action repeat. This prevents DQN from bootstrapping on stale observations if ALE hits the time limit before a repeat finishes.
 
 Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.
 
