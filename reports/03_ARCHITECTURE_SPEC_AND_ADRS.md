@@ -12,7 +12,7 @@ The proposed system has three cumulative configurations. These are planning targ
 | P2 — Predictive polymethod agent | P1 + object/latent cross-scale attention + action-conditioned representation prediction + selective plasticity + adaptive replay + intrinsic/extrinsic value branches | Preferred research direction after P1 correctness; combine stronger perception, memory, and exploration |
 | P3 — Imagination-assisted ensemble | P2 + stochastic latent dynamics + uncertainty-gated search + teacher-to-actor distillation + optional high-fidelity visual modeling | Higher-compute experimental branch for sample efficiency and long-horizon reasoning |
 
-These configurations preserve an executable route for every major method family. Resource control changes how much work is scheduled and how data is stored; it need not delete useful representations or ensemble structure. Minimal models remain diagnostic comparators only.
+These configurations follow the [feature preservation rule](../README.md#feature-preservation). P1 must make every existing capability runnable, including dormant or broken modes. Moving recurrence out of a feedforward adapter changes ownership, not which recurrent modes are available. Resource controls must preserve the intended configuration and objective. Minimal models are diagnostic comparators only, and newer variants must leave P1 runnable.
 
 ## Proposed module boundaries
 
@@ -108,7 +108,7 @@ Encoder microbatching alone does not guarantee lower backward memory if all micr
 
 Retain the three feature scales. Introduce scale embeddings and relative spatial information at attention boundaries. Add a small bank of learned global/object queries that cross-attends to all scales; combine this output with the current per-scale pooled features through a residual gate. Use optional high-resolution motion tokens from frame differences. Keep a background/global path because static ladders, walls, and score-related cues can be decision-relevant.
 
-A candidate with 32 latent queries attending to 600 image tokens uses 19,200 query-key pairs per head per cross-attention pass, versus 180,000 pairs across the three existing self-attention maps. This comparison excludes projections, local branches, extra passes, and latent self-attention. Adding the cross-attention on top of unchanged branches increases work; replacing selected dense attention passes with local attention plus latent exchange can lower cost while retaining both local and global method families. Profile at equal return quality. This is a transfer hypothesis from [Perceiver](https://arxiv.org/abs/2103.03206), not an Atari benchmark result.
+A candidate with 32 latent queries attending to 600 image tokens uses 19,200 query-key pairs per head per cross-attention pass, versus 180,000 pairs across the three existing self-attention maps. This comparison excludes projections, local branches, extra passes, and latent self-attention. Adding cross-attention on top of unchanged branches increases work. Local attention plus latent exchange can be compared in a separate P2 variant while the complete original dense per-scale attention path remains runnable and tested. Profile at equal return quality. This is a transfer hypothesis from [Perceiver](https://arxiv.org/abs/2103.03206), not an Atari benchmark result.
 
 Use a single explicitly owned LSTM as the initial temporal core. A later two-timescale design combines that fast recurrent core with sparse longer-context causal attention or a selective state-space branch, fused by a learned gate. A second core is justified only by measured long-delay tasks. Its cached state, reset behavior, and replay burn-in must be specified as carefully as the LSTM. [GTrXL](https://arxiv.org/abs/1910.06764) motivates stable gated temporal attention; a selective state-space hybrid is a more speculative alternative.
 
@@ -137,6 +137,8 @@ Keep imagined data in a separate provenance-labeled store or compute it on deman
 Do not average the ith quantile from several models and call it the quantile function of their mixture: quantile averaging generally represents a different distribution. To form a mixture target, sample returns from the components and refit/project the quantiles, or specify a deliberate Wasserstein barycenter. Distill action rankings or complete sampled distributions under a stated objective. A diffusion visual teacher is an optional fidelity tool for small-object dynamics, not a free upgrade to the actor's runtime. [DIAMOND](https://arxiv.org/abs/2405.12399)
 
 ## Proposed architecture decision records
+
+Architectural alternatives below record trade-offs. Alternatives that omit an existing feature are comparator designs only and cannot replace a preserved configuration. This also applies when revisiting an ADR.
 
 ### ADR-001 — Own the recurrent learner; adapt SB3 at documented boundaries
 
@@ -180,4 +182,4 @@ Do not average the ith quantile from several models and call it the quantile fun
 
 ## Migration acceptance sequence
 
-First establish the active feedforward reference with a truthful manifest and evaluation. Next repair P1 contracts in a bounded environment and verify exact synthetic sequence targets. Then validate resource accounting and resume semantics. P2 requires a stable P1 across the screening games; P3 requires calibrated real-data prediction. Every phase retains the prior complete configuration so failures in a new branch remain attributable. These are implementation prerequisites for future work, not additional work performed during this review.
+First establish the active feedforward reference with a truthful manifest and evaluation, and inventory existing modes with their notebook provenance and regression tests. Next repair P1 contracts in a bounded environment and verify exact synthetic sequence targets. Then validate resource accounting and resume semantics with an end-to-end run of the full intended configuration. P1 acceptance requires passing evidence for each inventoried mode and the combined agent. P2 requires a stable P1 across the screening games. P3 requires calibrated real-data prediction. Every phase retains the prior complete configuration so failures in a new branch remain attributable. These are implementation prerequisites for future work, not additional work performed during this review.

@@ -6,6 +6,8 @@ The principal outcome is improvement in game return at a stated real-interaction
 
 No experiments in this document have been run. The checks below are proposed acceptance criteria for implementation. Existing evidence consists of notebook inspection and the bounded probes listed in [the evidence report](05_EVIDENCE_AND_SOURCES.md).
 
+The [feature preservation rule](../README.md#feature-preservation) is a release requirement. A reduced reference, toy fixture, or ablation can establish a specific result but cannot establish that the full existing design works.
+
 ## Gate 0 — Reconstruct a truthful reference
 
 Archive the existing notebook hash, its saved outputs, and the active configuration. Pin a compatible SB3/sb3-contrib/PyTorch/Gymnasium/ALE set. Record ROM provenance/checksums where available, environment ID, wrapper order, no-op starts, action repeat, max pooling, grayscale/resize, frame stack, sticky actions, reward clipping, life-loss handling, maximum episode duration, and action set.
@@ -14,7 +16,7 @@ Keep a historical-protocol reproduction and a modern standardized protocol as se
 
 Seed Python/NumPy/PyTorch, action spaces, and each environment with distinct recorded streams. Record actual package versions and hardware, not only install commands. Freeze the code/configuration used by each run. A manifest must distinguish an interrupted run, a valid resumed run, and a warm restart from weights.
 
-**Pass condition:** a fresh-process, bounded reference experiment constructs the actual active DQN with the correct observation layout, writes a manifest/checkpoint, and evaluates on a separate environment with finite outputs. Completion of this gate does not establish research superiority.
+**Pass condition:** a fresh-process, bounded reference experiment constructs the actual active DQN with the correct observation layout, writes a manifest/checkpoint, and evaluates on a separate environment with finite outputs. Record an inventory of active and dormant capabilities and modes, with notebook locations, intended behavior, and planned regression tests. Completion of this gate does not establish research superiority or satisfy P1 acceptance.
 
 ## Gate 1 — Prove the intended learner's contracts
 
@@ -22,6 +24,7 @@ Use toy environments and small tensors before Atari. These tests target real fai
 
 | Test | Adversarial setup | Required outcome | Related recommendation |
 |---|---|---|---|
+| Existing feature coverage | Exercise each inventoried active and dormant mode in a valid configuration | Each mode has a passing behavior test, including modes that were broken in the notebook | R01/R02/R03/R06 |
 | Construction/optimizer ownership | Small custom policy and replay; enumerate parameter identities | Every intended online parameter belongs to the optimizer exactly once; target/prior parameters excluded; adapter signatures work | R06/R10 |
 | One-step gradient effect | Known nonzero synthetic loss | Intended encoder/core/head parameters change; untouched target parameters do not; no NaN/Inf | R06/R09/R10 |
 | Pixel normalization | All-zero, all-255, and patterned uint8 images | Values reach the encoder at the specified scale exactly once; HWC/CHW rules explicit | R03/R06 |
@@ -43,7 +46,7 @@ Use toy environments and small tensors before Atari. These tests target real fai
 | Memory causality | Long-context attention/SSM branch with reset masks | No future or prior-episode information reaches a prediction; streaming and replay states agree | R19 |
 | Checkpoint roundtrip | Save all supported states; resume next update on same fixed batch | Parameters, optimizer, counters, RNG and replay semantics match; exact simulator resume claimed only if tested | R05 |
 
-**Pass condition:** the full P1 agent passes the listed tests and completes a short toy-task learning run. A passing forward pass alone is insufficient. Preserve unsuccessful test evidence until corrected; distinguish unsupported optional modes from supported configurations.
+**Pass condition:** the full P1 agent passes the applicable tests and completes a short toy-task learning run. A passing forward pass alone is insufficient. Preserve unsuccessful test evidence until corrected. A broken or untested existing optional mode remains an open blocker, not an unsupported exception. Mutually exclusive modes have separate tests. Tests for future additions apply when those additions are introduced.
 
 ## Gate 2 — Establish resource feasibility and numerics
 
@@ -73,7 +76,7 @@ Let G be games, S seeds, D decisions per run, and r measured complete-system dec
 
 At the historical 26 decisions/second, six games × five seeds × 100,000 decisions would be about **32.1 aggregate hours**. This is only arithmetic using the incomplete feedforward run's cumulative rate; it is not a P1/P2/P3 forecast. It also excludes evaluation and assumes a constant rate, which is unverified. Measure each candidate before committing a campaign budget.
 
-**Pass condition:** at least 20% proposed working-memory headroom on the chosen device under the intended steady-state batch and horizon, finite loss/gradients, bounded host memory and queue size, and recorded wall-clock work. The 20% threshold is a proposed operational target, not a literature constant.
+**Pass condition:** run the full intended P1 configuration end to end at its declared target steady-state shape. Exercise collection, sequence replay, recurrent distributional updates with exploration intact, checkpointing, and independent evaluation. Record finite loss/gradients, bounded host memory and queue size, wall-clock work, and the proposed 20% working-memory headroom on the chosen device. Reducing model capacity, heads, quantiles, or unroll length, or disabling an existing feature, cannot satisfy the full-design gate. The 20% threshold is a proposed operational target, not a literature constant.
 
 ## Gate 3 — Screen complete combinations
 
@@ -96,7 +99,7 @@ Run at least three independent seeds for early rejection, then at least five for
 | X11 | Latent teacher versus latent + diffusion visual teacher | Is high-fidelity modeling the limiting factor? | Improved visual/control fidelity and net GPU-hour benefit including teacher |
 | X12 | Complete synchronous configuration versus versioned asynchronous actors | Is collection or learning the practical bottleneck? | Matched reuse ratio, bounded lag, throughput and score consistency |
 
-Diagnostic comparisons may disable a component temporarily to identify its contribution. The principal candidate remains the complete innovative architecture. When an interaction is harmful, compare corrected scheduling, normalization, masks, or parameter sharing before declaring the method intrinsically unhelpful.
+Explicitly labeled diagnostic comparisons may turn off a component to identify its contribution. They do not replace the complete configuration or count toward its acceptance. When an interaction is harmful, investigate scheduling, normalization, masks, or parameter sharing without removing the existing capability.
 
 ## Gate 4 — Quantify interactions and avoid winner selection bias
 
@@ -127,6 +130,6 @@ The first acceptable use of a model can be better representation or a teacher wi
 | Checkpoint | Online/target networks, optimizer/scaler, prior parameters, RNG, schedules, sampler state, replay metadata or declared replay recovery |
 | Evaluation record | Independent env seed/protocol, full-game extrinsic returns, action-selection mode, episode lengths, checkpoint identity |
 | Research record | Hypothesis, dependencies, budgets, comparison arms, acceptance rule, result and uncertainty, follow-up decision |
-| Architecture record | Chosen ADR variant, deviations, unsupported optional modes, state/schema version |
+| Architecture record | Chosen ADR variant, deviations, feature inventory with regression evidence, unresolved mode blockers, state/schema version |
 
 The current report proposes these artifacts; it has not created training configurations or checkpoint files. Implementation should begin with the coordinated P1 correctness work, followed by resource feasibility and the P2 interaction experiments.

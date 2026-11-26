@@ -1,0 +1,109 @@
+"""Run the original SB3 learner with an explicit smoke or historical-scale budget."""
+from contextlib import suppress
+import math
+import os
+from pathlib import Path
+import random
+import tempfile
+
+import numpy as np
+from stable_baselines3 import DQN
+from stable_baselines3.common.logger import Logger, configure
+import torch
+
+from .artifacts import digest
+from .protocol import make_env
+from .vision import SB3AtariCNN_Final
+
+
+def seed_process(seeds: dict, phase: str):
+    random.seed(seeds[f"{phase}_python"])
+    np.random.seed(seeds[f"{phase}_numpy"])
+    torch.manual_seed(seeds[f"{phase}_torch"])
+    torch.set_num_threads(2)
+
+
+def build_model(env, config: dict) -> DQN:
+    return DQN(
+        "CnnPolicy", env, device="cpu", seed=None, verbose=0,
+        policy_kwargs=dict(features_extractor_class=SB3AtariCNN_Final,
+                           features_extractor_kwargs=config["model"], normalize_images=True),
+        buffer_size=config["budget"]["buffer_size"],
+        learning_starts=config["budget"]["learning_starts"], **config["dqn"],
+    )
+
+
+class LossLogger(Logger):
+    last_loss: float | None = None
+
+    def record(self, key, value, exclude=None):
+        if key == "train/loss":
+            self.last_loss = float(value)
+            if not math.isfinite(self.last_loss):
+                raise FloatingPointError("nonfinite SB3 DQN loss")
+        super().record(key, value, exclude)
+
+
+def save_checkpoint(model: DQN, target: Path) -> dict:
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=".checkpoint.", suffix=".zip")
+    os.close(fd)
+    try:
+        model.save(name)
+        with open(name, "rb") as checkpoint:
+            os.fsync(checkpoint.fileno())
+        os.replace(name, target)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(name)
+    return {"path": target.name, "sha256": digest(target)}
+
+
+def update_statistics(decisions: int, updates: int, batch_size: int) -> dict:
+    samples = updates * batch_size
+    return {
+        "optimizer_updates_per_decision": updates / decisions if decisions else None,
+        "replay_samples_drawn": samples,
+        "replay_samples_per_decision": samples / decisions if decisions else None,
+    }
+
+
+def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False):
+    requested = config["budget"]["decisions"]
+    run.phase("training", status="running", requested_decisions=requested, decisions=0,
+              vector_steps=0, optimizer_updates=0, ale_frames=None)
+    seed_process(seeds, "train")
+    env, effective, ale = make_env(config["protocol"], training=True, env_seed=seeds["train_env"],
+                                   action_seed=seeds["train_action"], observation_seed=seeds["train_observation"])
+    before = ale.getFrameNumber()
+    model = logger = None
+    try:
+        run.phase("training", protocol=effective)
+        model = build_model(env, config)
+        if tensorboard:
+            base = configure(str(run.path / "tensorboard"), ["tensorboard"])
+            logger = LossLogger(base.get_dir(), base.output_formats)
+        else:
+            logger = LossLogger(None, [])
+        model.set_logger(logger)
+        model.learn(total_timesteps=requested)
+        if model.num_timesteps != requested or model._n_updates <= 0:
+            raise RuntimeError("training did not reach the requested horizon with an optimizer update")
+        if any(not p.isfinite().all().item() for net in (model.q_net, model.q_net_target) for p in net.parameters()):
+            raise FloatingPointError("nonfinite checkpoint parameters")
+        checkpoint = save_checkpoint(model, run.path / "checkpoint.zip")
+    finally:
+        try:
+            frames = ale.getFrameNumber() - before
+            decisions = model.num_timesteps if model is not None else 0
+            updates = model._n_updates if model is not None else 0
+            loss = logger.last_loss if logger is not None else None
+            run.phase("training", decisions=decisions, vector_steps=decisions, optimizer_updates=updates,
+                      ale_frames=frames, ale_frames_include_reset_work=True,
+                      last_loss=loss if loss is not None and math.isfinite(loss) else None,
+                      **update_statistics(decisions, updates, config["dqn"]["batch_size"]))
+        finally:
+            if logger is not None:
+                logger.close()
+            env.close()
+
+    run.phase("training", status="completed", checkpoint=checkpoint)

@@ -1,1 +1,43 @@
 # atari_advanced_rl_experiment
+
+This project develops the advanced Atari agent defined in [the notebook](AtariCNN_EX.ipynb). The saved run is an interrupted feedforward SB3 DQN run on Assault. It is the historical reference, not a run of the full recurrent design.
+
+## Feature preservation
+
+**Repair the existing design without removing features.** Preserve and make runnable the intended capabilities and configuration modes already present in the notebook, including dormant or broken ones. Refactoring, correcting faulty behavior, and replacing implementation machinery are allowed when the capability remains available and its intended behavior is tested. Do not drop, silently disable, or relabel an existing mode as unsupported to pass a test or fit a resource budget.
+
+Before refactoring, inventory each existing capability and mode with its notebook location, intended behavior, and planned regression test. Cover each mode in a valid configuration. Mutually exclusive modes need separate tests, not simultaneous activation. Keep the active feedforward path as a reproducible reference and use reduced models only as explicitly labeled diagnostics or comparisons.
+
+P1 is complete only when each inventoried mode has passing evidence and the full intended recurrent agent runs end to end with the visual stack, recurrence, distributional ensemble, bootstrapped exploration, NoisyNet, and prioritized sequence replay intact. Demonstrate feasibility at the declared target configuration without shortening its unroll or reducing its heads, quantiles, or model capacity to pass the gate. Later variants must leave the complete P1 configuration runnable.
+
+Start with the [roadmap](reports/00_REVIEW_AND_PRIORITIES.md), [architecture specification](reports/03_ARCHITECTURE_SPEC_AND_ADRS.md), and [acceptance gates](reports/04_EXPERIMENTS_AND_ACCEPTANCE.md).
+
+## Run the Assault reference
+
+On Linux x86-64, install [uv](https://docs.astral.sh/uv/) and use the checked-in Python version and dependency lock.
+
+```sh
+uv sync --locked
+uv run --frozen pytest -m 'not atari'
+uv run --frozen pytest -m atari
+```
+
+Run the three Gate 0 checks from the repository root. Each output directory must be new. Each command trains for 64 decisions, saves a checkpoint, and launches a fresh evaluator for one full episode at the declared ALE cap.
+
+```sh
+uv run --frozen python -m atari_rl run --config configs/assault.toml --protocol legacy --budget smoke --seed 42 --output runs/gate0-legacy-1
+uv run --frozen python -m atari_rl run --config configs/assault.toml --protocol legacy --budget smoke --seed 42 --output runs/gate0-legacy-2
+uv run --frozen python -m atari_rl run --config configs/assault.toml --protocol modern --budget smoke --seed 42 --output runs/gate0-modern-1
+```
+
+Both use the same pinned Assault ROM. The legacy registration uses no sticky actions, while modern ALE uses 0.25. Neither is a claim of exact historical reproduction. The original longer training budget is selectable as `--budget reference`. The short smoke budget does not measure learning quality. Evaluation measures unclipped extrinsic return without ending episodes at life loss. It records whether the episode ended at game over or at the protocol time limit. The evaluator pools only frames from the current action repeat, so a short final repeat cannot return stale frames. Training keeps the notebook's pinned SB3 wrapper.
+
+Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.
+
+```sh
+uv run --frozen python -m atari_rl evaluate --run-dir runs/gate0-legacy-1 --episodes 1 --action-mode deterministic --output runs/gate0-legacy-1/reevaluation.json
+```
+
+Use `--action-mode stochastic` for a separately labeled seeded epsilon-greedy evaluation. For TensorBoard, install with `uv sync --locked --extra diagnostics` and add `--tensorboard` to the run command. The saved model supports evaluation. It is not an exact-resume checkpoint.
+
+See the [historical run receipt](docs/historical-assault.json) and [feature inventory](docs/feature-inventory.md). This runner and the synthetic contracts do not certify the full recurrent agent.

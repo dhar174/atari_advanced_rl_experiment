@@ -7,8 +7,8 @@ This repository contains a custom Atari-playing reinforcement learning agent bui
 ## Experimental Research Guardrails
 
 - Treat the repository as an **experimental research codebase**, not a generic production app.
-- Preserve the intent of existing experimental architectures, ablations, reward designs, and algorithmic choices unless the user explicitly asks to replace them.
-- Do **not** simplify a deliberately complex research design just to make it more efficient, more conventional, or easier to maintain.
+- Follow the [repository's feature preservation rule](../README.md#feature-preservation). Preserve and repair existing experimental capabilities and modes, including dormant and broken ones.
+- Do **not** simplify the full design or drop, disable, or mark an existing feature unsupported to pass a correctness or resource gate. Labeled baselines and ablations are comparisons only.
 - When improving code, optimize **within** the architecture's research goals and theoretical motivation.
 - If a design seems unusual, assume it may be intentional for experimentation; document trade-offs and proposed alternatives instead of silently flattening it into a standard baseline.
 

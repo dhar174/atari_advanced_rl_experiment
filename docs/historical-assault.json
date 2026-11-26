@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "notebook": "AtariCNN_EX.ipynb",
+  "notebook_sha256": "b675160ef42cbc38bb6bf77fc7b899eb21a8fc27f293d2d3720a40cd08688a31",
+  "source_cells": {
+    "training": 11,
+    "definitions": [
+      7,
+      8,
+      9,
+      10
+    ]
+  },
+  "algorithm": "stable_baselines3.dqn.dqn.DQN",
+  "policy": "CnnPolicy",
+  "environment": "AssaultNoFrameskip-v4",
+  "explicit_environment_seed": 42,
+  "vector_envs": 1,
+  "frame_stack": 4,
+  "extractor": {
+    "class": "SB3AtariCNN_Final",
+    "features_dim": 512,
+    "d_model": 512,
+    "num_heads": 8,
+    "use_rnn": false
+  },
+  "dqn": {
+    "learning_rate": 0.0001,
+    "buffer_size": 100000,
+    "learning_starts": 10000,
+    "batch_size": 32,
+    "tau": 1,
+    "gamma": 0.99,
+    "train_freq": 4,
+    "target_update_interval": 1000,
+    "exploration_fraction": 0.1,
+    "exploration_final_eps": 0.01
+  },
+  "requested_timesteps": 1000000,
+  "last_logged_timesteps": 132402,
+  "outcome": "interrupted",
+  "reason": "KeyboardInterrupt",
+  "saved_training_statistics": {
+    "rolling_episode_reward": 331,
+    "reported_fps": 26
+  },
+  "checkpoint": null,
+  "evaluation": null,
+  "unverified": [
+    "Historical resolved package versions",
+    "ROM fingerprint",
+    "Effective emulator and wrapper defaults",
+    "Python/NumPy/PyTorch and model RNG seeds",
+    "Exact device and effective runtime settings"
+  ],
+  "interpretation": "The recurrent definitions are dormant. Saved training statistics are neither independent evaluation nor a reproduction target."
+}
