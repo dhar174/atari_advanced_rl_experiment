@@ -4,6 +4,8 @@ The notebook contains a promising visual encoder and an ambitious recurrent Rain
 
 No notebook or implementation code was changed for this review. All architecture decisions below are proposed. Local forward/shape probes and source checks support implementation findings; no new Atari training, reward benchmark, or GPU performance benchmark was run.
 
+The [feature preservation rule](../README.md#feature-preservation) governs the roadmap. The first milestone inventories existing capabilities and modes, including dormant or broken ones. The acceptance target is the complete repaired design, not a passing subset.
+
 ## Report map
 
 1. [Notebook audit](01_NOTEBOOK_AUDIT.md) — every-cell coverage, active versus dormant paths, evidence locations, correctness defects, and resource arithmetic.
@@ -202,9 +204,9 @@ Audit references A/B point to findings in report 01; paper names and design sect
 
 | Stage | Recommendations | Entry condition | Result to establish |
 |---|---|---|---|
-| Establish trustworthy reference | R01–R05, R27 | Existing notebook fingerprint preserved | Reproducible active-DQN reference, correct evaluation, valid input tests, useful profile |
+| Establish trustworthy reference | R01–R05, R27 | Existing notebook fingerprint preserved | Reproducible active-DQN reference, feature-to-test inventory, correct evaluation, valid input tests, useful profile |
 | Repair complete intended learner | R06–R11 | Pinned interfaces and bounded test environment | Correct recurrent distributional bootstrapped learning; no future/reset leakage |
-| Make the full method feasible | R12–R15 | Correct tensors, target semantics, and capacity units | Bounded RAM/VRAM, exact chunked loss, practical replay throughput |
+| Make the full method feasible | R12–R15 | Correct tensors, target semantics, and capacity units | Full intended configuration runs end to end with bounded RAM/VRAM, exact chunked loss, and practical replay throughput |
 | Strengthen the central combination | R16–R18, R20–R23 | P1 passes correctness and multi-seed screening | Better use of large visual model, replay, exploration, and temporal supervision |
 | Explore long-horizon and model-based branches | R19, R24–R26 | Predictive calibration, robust evaluation, adequate compute | Measured value from long memory, latent planning, or visual teachers |
 
@@ -216,7 +218,7 @@ R07/R08/R09/R10 are coordinated parts of one correctness repair; completing only
 
 **Higher ceiling:** P3 adds stochastic latent planning and distillation, with a diffusion teacher as a later optional branch. Its sample-efficiency upside is larger and its uncertainty/cost are also larger.
 
-**Lower migration alternative:** repair the custom SB3 subclass in place with pinned hooks, custom persistence, and explicit network ownership. This keeps more notebook structure but leaves more coupling to base-library internals; its future maintenance cost is higher. A pure replacement with a smaller vanilla model is useful as a comparator but does not meet the principal architectural objective.
+**Lower migration alternative:** repair the custom SB3 subclass in place with pinned hooks, custom persistence, and explicit network ownership. This keeps more notebook structure but leaves more coupling to base-library internals; its future maintenance cost is higher. A smaller vanilla model is a comparator only. It cannot replace P1 or satisfy its acceptance gates.
 
 ## Limits of this review
 

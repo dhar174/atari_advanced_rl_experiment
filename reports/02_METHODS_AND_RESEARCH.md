@@ -119,7 +119,7 @@ Annotation-assisted object-centric world models are a separate alternative. They
 | Diffusion teacher × compact actor | Rich visual supervision with bounded acting latency | Teacher compute dominates total budget | End-to-end GPU-hours including teacher and distillation |
 | Asynchronous actors × versioned recurrent replay | Scales data diversity and learner utilization | Actor lag and representation drift corrupt histories | Policy version gap, burn-in residual discrepancy, queue age |
 
-The matrix defines hypotheses to test, not additive expected gains. A useful experiment estimates the interaction between A and B while holding the rest of the complete configuration fixed. Negative interaction should lead first to better scheduling, normalization, or ownership, rather than automatically removing a method family.
+The matrix defines hypotheses to test, not additive expected gains. A useful experiment estimates the interaction between A and B while holding the rest of the complete configuration fixed. If methods interfere, investigate scheduling, normalization, and ownership. A diagnostic ablation or a negative result is not grounds for removing an existing capability under the [feature preservation rule](../README.md#feature-preservation).
 
 ## Comparing research regimes fairly
 
