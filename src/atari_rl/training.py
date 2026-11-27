@@ -6,12 +6,15 @@ from pathlib import Path
 import random
 import tempfile
 
+from gymnasium.spaces import Box
 import numpy as np
 from stable_baselines3 import DQN
 from stable_baselines3.common.logger import Logger, configure
 import torch
 
 from .artifacts import digest
+from .config import resolve_dqn_image_preprocessing
+from .preprocessing import ATARI_CHW
 from .protocol import make_env
 from .vision import SB3AtariCNN_Final
 
@@ -23,7 +26,20 @@ def seed_process(seeds: dict, phase: str):
     torch.set_num_threads(2)
 
 
+def validate_dqn_image_space(space) -> None:
+    """Require the Box contract that makes SB3 normalize on both Q-network paths."""
+    if (
+        not isinstance(space, Box)
+        or space.shape != ATARI_CHW
+        or space.dtype != np.uint8
+        or not (np.all(space.low == 0) and np.all(space.high == 255))
+    ):
+        raise ValueError("DQN observation space must be a uint8 CHW Box of shape (4, 84, 84) with bounds [0, 255]")
+
+
 def build_model(env, config: dict) -> DQN:
+    resolve_dqn_image_preprocessing(config.get("image_preprocessing"))
+    validate_dqn_image_space(env.observation_space)
     return DQN(
         "CnnPolicy", env, device="cpu", seed=None, verbose=0,
         policy_kwargs=dict(features_extractor_class=SB3AtariCNN_Final,

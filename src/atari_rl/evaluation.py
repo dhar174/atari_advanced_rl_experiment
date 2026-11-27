@@ -10,8 +10,9 @@ from stable_baselines3.common.vec_env import VecEnv
 import torch
 
 from .artifacts import atomic_json, checkpoint_for, module_identity, now, runtime_identity
+from .config import resolve_dqn_image_preprocessing
 from .protocol import make_env
-from .training import seed_process
+from .training import seed_process, validate_dqn_image_space
 
 
 def collect_episodes(env, policy, *, episodes: int, seed: int, deterministic: bool) -> list[dict]:
@@ -81,6 +82,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
     try:
         checkpoint = manifest["training"]["checkpoint"]
         seeds = manifest["seeds"]
+        preprocessing = resolve_dqn_image_preprocessing(manifest["config"].get("image_preprocessing"))
         record.update(checkpoint=checkpoint, seeds={k: v for k, v in seeds.items() if k.startswith("eval_")},
                       phase_protocol=manifest["config"]["protocol_name"], reward="unclipped_extrinsic",
                       recurrent=False)
@@ -88,6 +90,10 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         torch.set_num_threads(2)
         record["evaluator_runtime"] = runtime_identity()
         model = DQN.load(path, device="cpu", custom_objects={"buffer_size": 1, "seed": None})
+        validate_dqn_image_space(model.observation_space)
+        if not all(network.normalize_images is True for network in (model.policy, model.q_net, model.q_net_target)):
+            raise ValueError("DQN checkpoint must have SB3 image normalization enabled")
+        record["image_preprocessing"] = preprocessing
         seed_process(seeds, "eval")
         model.action_space.seed(seeds["eval_policy_action"])
         env, effective, _ = make_env(manifest["config"]["protocol"], training=False, env_seed=seeds["eval_env"],

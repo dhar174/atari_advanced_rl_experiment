@@ -11,6 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
+from .preprocessing import ATARI_CHW, prepare_atari_pixels
+
 _base_coord_cache = {}
 
 class CoordConv2d(nn.Module):
@@ -837,7 +839,11 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         # Compute shape by doing one forward pass
         with torch.no_grad():
             n_flatten = self.cnn(
-                torch.as_tensor(observation_space.sample()[None]).float()
+                prepare_atari_pixels(
+                    observation_space.sample()[None],
+                    encoding="raw_uint8",
+                    chw_shape=observation_space.shape,
+                )
             ).shape[1]
         # Ensure that RNN is disabled for DQN, as it's not supported
         # assert not use_rnn, "RNN is not supported for DQN. Set use_rnn=False."
@@ -855,23 +861,26 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         Forward pass through the CNN feature extractor.
 
         Args:
-            observations (torch.Tensor): Batch of observations with shape (batch_size, C, H, W)
+            observations (torch.Tensor): SB3-prepared float32 pixels in [0, 1], in BCHW order.
 
         Returns:
             torch.Tensor: Extracted features with shape (batch_size, features_dim)
         """
-        if observations.ndim != 4 or tuple(observations.shape[1:]) != (4, 84, 84):
+        if observations.ndim != 4 or tuple(observations.shape[1:]) != ATARI_CHW:
             raise ValueError("expected batched CHW Atari stacks with shape [B, 4, 84, 84]")
-        return self.linear(
-            self.cnn(observations)
-        )  # Should return (batch_size, features_dim)
+        pixels = prepare_atari_pixels(observations, encoding="unit_float32")
+        return self.linear(self.cnn(pixels))
 
     def extract_features(self, observations: torch.Tensor, hidden=None):
         """
         Extract features and propagate the RNN hidden state.
+        Direct callers provide already-normalized float32 pixels in [0, 1].
         If no RNN is used, hidden can be ignored.
         """
-        out = self.cnn(observations, hidden)
+        pixels = prepare_atari_pixels(
+            observations, encoding="unit_float32", chw_shape=self._observation_space.shape,
+        )
+        out = self.cnn(pixels, hidden)
         if self.cnn.use_rnn:
             # out is (features, hidden)
             features, new_hidden = out
