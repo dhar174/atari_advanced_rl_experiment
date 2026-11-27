@@ -47,6 +47,35 @@ def test_actor_and_replay_agree_for_unequal_batch_time_axes():
     assert prepare_atari_pixels(result, encoding="unit_float32") is result
 
 
+@pytest.mark.parametrize("encoding", ["raw_uint8", "unit_float32"])
+def test_torch_pixels_keep_device_in_default_device_context(encoding):
+    from atari_rl.preprocessing import prepare_atari_pixels
+
+    raw = torch.from_numpy(patterned_pixels())
+    expected = raw.float() / 255.0
+    source = raw if encoding == "raw_uint8" else expected
+    with torch.device("meta"):
+        result = prepare_atari_pixels(source, encoding=encoding)
+    assert result.device == source.device
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    if encoding == "unit_float32":
+        assert result is source
+
+
+@pytest.mark.parametrize("encoding", ["raw_uint8", "unit_float32"])
+def test_negative_stride_numpy_pixels_keep_flipped_values(encoding):
+    from atari_rl.preprocessing import prepare_atari_pixels
+
+    raw = patterned_pixels()
+    expected = torch.from_numpy(raw).float().flip(-1) / 255.0
+    source = raw if encoding == "raw_uint8" else raw.astype(np.float32) / 255.0
+    flipped = np.flip(source, axis=-1)
+    assert flipped.strides[-1] < 0
+    result = prepare_atari_pixels(flipped, encoding=encoding)
+    assert result.shape == SHAPE and result.device.type == "cpu"
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("encoding,dtype,shape,value,error", [
     ("raw_uint8", torch.uint8, (3, 84, 84, 4), 255, "CHW"),
     ("raw_uint8", torch.uint8, (3, 4, 5, 84, 84), 255, "CHW"),
@@ -80,6 +109,33 @@ class ProbeImages(gym.Env):
 class FixedPixels(gym.spaces.Box):
     def sample(self, mask=None, probability=None):
         return patterned_pixels()
+
+
+def test_extractor_sizes_on_a_prepared_float_observation_space(monkeypatch):
+    from atari_rl.vision import AtariCNN_Final, SB3AtariCNN_Final
+
+    class PreparedPixels(gym.spaces.Box):
+        def sample(self, mask=None, probability=None):
+            return patterned_pixels().astype(np.float32) / 255.0
+
+    space = PreparedPixels(0.0, 1.0, SHAPE, np.float32)
+    seen = []
+    original = AtariCNN_Final.forward
+
+    def record(self, pixels, *args, **kwargs):
+        seen.append(pixels.detach().clone())
+        return original(self, pixels, *args, **kwargs)
+
+    monkeypatch.setattr(AtariCNN_Final, "forward", record)
+    torch.set_num_threads(2)
+    extractor = SB3AtariCNN_Final(space, features_dim=16).eval()
+    expected = torch.from_numpy(space.sample()[None])
+    assert len(seen) == 1
+    torch.testing.assert_close(seen[0], expected, rtol=0, atol=0)
+    with torch.inference_mode():
+        output = extractor(expected)
+    assert output.shape == (1, 16) and torch.isfinite(output).all()
+    torch.testing.assert_close(seen[-1], expected, rtol=0, atol=0)
 
 
 def test_real_cnn_probe_online_and_target_are_normalized(monkeypatch):

@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
-from .preprocessing import ATARI_CHW, prepare_atari_pixels
+from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
 
 _base_coord_cache = {}
 
@@ -836,12 +836,25 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
             rnn_hidden_size=rnn_hidden_size,
             features_dim=features_dim,
         )
-        # Compute shape by doing one forward pass
+        # The standalone extractor sizes from either declared Box encoding.
+        sizing_encoding: PixelEncoding
+        if observation_space.dtype == np.uint8:
+            sizing_encoding = "raw_uint8"
+        elif (
+            observation_space.dtype == np.float32
+            and np.all(observation_space.low >= 0)
+            and np.all(observation_space.high <= 1)
+        ):
+            sizing_encoding = "unit_float32"
+        else:
+            raise ValueError("extractor sizing requires uint8 pixels or a float32 Box bounded by [0, 1]")
+
+        # Keep the sizing pass in the same initialization order as the DQN baseline.
         with torch.no_grad():
             n_flatten = self.cnn(
                 prepare_atari_pixels(
                     observation_space.sample()[None],
-                    encoding="raw_uint8",
+                    encoding=sizing_encoding,
                     chw_shape=observation_space.shape,
                 )
             ).shape[1]

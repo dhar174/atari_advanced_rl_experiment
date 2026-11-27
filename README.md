@@ -41,6 +41,8 @@ Environment observations and replay images are CHW `uint8` pixels in `[0, 255]`.
 - **SB3 DQN** uses a `uint8` observation space and `normalize_images=True` for both Q-networks. SB3 does the conversion, and the extractor validates the prepared floats without scaling them again. The independent evaluator checks that saved checkpoints use this contract. New run and evaluation records declare the owner and encodings. Prior v1 records with no declaration default to this same SB3 contract.
 - **Native actor and replay learner** will both call `atari_rl.preprocessing.prepare_atari_pixels(..., encoding="raw_uint8")` once before the visual encoder. The helper also accepts explicitly prepared `unit_float32` tensors without scaling. It does not infer encodings or rearrange axes. The native learner is not wired up yet.
 
+The standalone extractor can size from a `float32` observation space explicitly bounded by `[0, 1]` without rescaling its sample. The reference DQN runner still requires the raw `uint8` observation space.
+
 When wiring the native learner, replace the two direct divisions in the historical notebook's cell 7 (lines 344 and 436 of its source) with this shared boundary. The notebook itself is unchanged.
 
 Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.
