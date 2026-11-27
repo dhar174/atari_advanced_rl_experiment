@@ -1,5 +1,8 @@
 schema_version = 1
 
+[image_preprocessing]
+owner = "sb3"
+
 [environment]
 frameskip = 1
 repeat = 4

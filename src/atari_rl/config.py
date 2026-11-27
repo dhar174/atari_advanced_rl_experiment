@@ -30,6 +30,21 @@ def validate_protocol(protocol: dict) -> None:
         raise ValueError("noop_max must be a nonnegative integer")
 
 
+def resolve_dqn_image_preprocessing(settings: dict | None) -> dict[str, str]:
+    """Resolve the fixed DQN contract, including older v1 configs and receipts."""
+    expected = {
+        "owner": "sb3",
+        "source_encoding": "raw_uint8",
+        "encoder_input_encoding": "unit_float32",
+    }
+    if settings is not None:
+        if not isinstance(settings, dict) or settings.get("owner") != expected["owner"]:
+            raise ValueError("DQN image preprocessing owner must be sb3")
+        if any(expected.get(key) != value or key not in expected for key, value in settings.items()):
+            raise ValueError("DQN image preprocessing must use raw_uint8 to unit_float32")
+    return expected
+
+
 def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     data = tomllib.loads(Path(path).read_text())
     if data["schema_version"] != 1:
@@ -54,4 +69,5 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     return {
         "schema_version": 1, "protocol_name": protocol, "budget_name": budget,
         "protocol": spec, "budget": values, "model": data["model"], "dqn": data["dqn"],
+        "image_preprocessing": resolve_dqn_image_preprocessing(data.get("image_preprocessing")),
     }
