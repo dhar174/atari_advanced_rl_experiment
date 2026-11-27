@@ -138,6 +138,18 @@ def test_extractor_sizes_on_a_prepared_float_observation_space(monkeypatch):
     torch.testing.assert_close(seen[-1], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("high,dtype", [(255, np.uint8), (1.0, np.float32)])
+def test_extractor_sizing_follows_model_device(high, dtype):
+    from atari_rl.vision import SB3AtariCNN_Final
+
+    space = gym.spaces.Box(0, high, SHAPE, dtype)
+    # The meta device exercises construction on a different device without requiring a GPU.
+    with torch.device("meta"):
+        extractor = SB3AtariCNN_Final(space, features_dim=16)
+    assert extractor.linear[0].weight.device.type == "meta"
+    assert extractor.features_dim == 16
+
+
 def test_real_cnn_probe_online_and_target_are_normalized(monkeypatch):
     from atari_rl.config import load_config
     from atari_rl.preprocessing import prepare_atari_pixels

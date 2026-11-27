@@ -851,13 +851,12 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
 
         # Keep the sizing pass in the same initialization order as the DQN baseline.
         with torch.no_grad():
-            n_flatten = self.cnn(
-                prepare_atari_pixels(
-                    observation_space.sample()[None],
-                    encoding=sizing_encoding,
-                    chw_shape=observation_space.shape,
-                )
-            ).shape[1]
+            sample = prepare_atari_pixels(
+                observation_space.sample()[None],
+                encoding=sizing_encoding,
+                chw_shape=observation_space.shape,
+            )
+            n_flatten = self.cnn(sample.to(device=next(self.cnn.parameters()).device)).shape[1]
         # Ensure that RNN is disabled for DQN, as it's not supported
         # assert not use_rnn, "RNN is not supported for DQN. Set use_rnn=False."
         self.linear = nn.Sequential(nn.Linear(n_flatten, features_dim), nn.SiLU())
