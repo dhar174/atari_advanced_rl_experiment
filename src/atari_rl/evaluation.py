@@ -11,6 +11,7 @@ import torch
 
 from .artifacts import atomic_json, checkpoint_for, module_identity, now, runtime_identity
 from .config import resolve_dqn_image_preprocessing
+from .coordinates import CoordinateEncoding, describe_coordinate_encoding, resolve_model_coordinates
 from .protocol import make_env
 from .training import seed_process, validate_dqn_image_space
 
@@ -65,6 +66,27 @@ def collect_episodes(env, policy, *, episodes: int, seed: int, deterministic: bo
     return returns
 
 
+def checkpoint_coordinate_encoding(model: DQN, config: dict) -> CoordinateEncoding:
+    """Require the configured and saved online and target encodings to agree."""
+    expected = resolve_model_coordinates(config["model"])
+    declared = config.get("coordinate_encoding", expected)
+    if not isinstance(declared, dict) or declared != expected or any(
+        type(declared[key]) is not type(value) for key, value in expected.items()
+    ):
+        raise ValueError("manifest coordinate encoding does not match its model settings")
+
+    for name, network in (("online", model.q_net), ("target", model.q_net_target)):
+        layer = network.features_extractor.cnn.coord_conv
+        actual = describe_coordinate_encoding(layer.mode, layer.num_freq, layer.normalize)
+        if (
+            actual != expected
+            or layer.position_channels != actual["position_channels"]
+            or layer.conv.in_channels != model.observation_space.shape[0] + layer.position_channels
+        ):
+            raise ValueError(f"{name} checkpoint coordinate encoding does not match its manifest")
+    return expected
+
+
 def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str) -> dict:
     if output.exists():
         raise FileExistsError(output)
@@ -94,6 +116,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         if not all(network.normalize_images is True for network in (model.policy, model.q_net, model.q_net_target)):
             raise ValueError("DQN checkpoint must have SB3 image normalization enabled")
         record["image_preprocessing"] = preprocessing
+        record["coordinate_encoding"] = checkpoint_coordinate_encoding(model, manifest["config"])
         seed_process(seeds, "eval")
         model.action_space.seed(seeds["eval_policy_action"])
         env, effective, _ = make_env(manifest["config"]["protocol"], training=False, env_seed=seeds["eval_env"],

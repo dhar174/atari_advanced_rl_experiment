@@ -3,6 +3,8 @@ import hashlib
 from pathlib import Path
 import tomllib
 
+from .coordinates import resolve_model_coordinates
+
 SEED_LABELS = (
     "train_python", "train_numpy", "train_torch", "train_env", "train_action", "train_observation",
     "eval_python", "eval_numpy", "eval_torch", "eval_env", "eval_action", "eval_observation",
@@ -55,8 +57,15 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
         raise ValueError(f"unknown budget: {budget}")
     spec = {**data["environment"], **data["protocol"][protocol]}
     validate_protocol(spec)
-    if data["model"]["use_rnn"]:
+    model = dict(data["model"])
+    if model["use_rnn"]:
         raise ValueError("the reference profile is feedforward; recurrent integration is tracked separately")
+    coordinate_encoding = resolve_model_coordinates(model)
+    model.update(
+        coord_mode=coordinate_encoding["mode"],
+        coord_num_freq=coordinate_encoding["num_freq"],
+        coord_normalize=coordinate_encoding["normalize"],
+    )
     values = data["budget"][budget]
     frequency = data["dqn"]["train_freq"]
     if type(frequency) is not int or frequency < 1:
@@ -68,6 +77,7 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
         raise ValueError("invalid training budget")
     return {
         "schema_version": 1, "protocol_name": protocol, "budget_name": budget,
-        "protocol": spec, "budget": values, "model": data["model"], "dqn": data["dqn"],
+        "protocol": spec, "budget": values, "model": model, "dqn": data["dqn"],
+        "coordinate_encoding": coordinate_encoding,
         "image_preprocessing": resolve_dqn_image_preprocessing(data.get("image_preprocessing")),
     }
