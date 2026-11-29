@@ -45,6 +45,21 @@ The standalone extractor can size from a `float32` observation space explicitly 
 
 When wiring the native learner, replace the two direct divisions in the historical notebook's cell 7 (lines 344 and 436 of its source) with this shared boundary. The notebook itself is unchanged.
 
+### Coordinate encoding
+
+The `[model]` settings `coord_mode`, `coord_num_freq`, and `coord_normalize` default to `"sinusoidal"`, `4`, and `true`. Use the same run command with a config that changes these settings to select another encoding.
+
+| Mode | Positional channels |
+| --- | --- |
+| `sinusoidal` | Four per frequency band, ordered as sine of x, sine of y, cosine of x, cosine of y |
+| `learnable` | 16 channels from the coordinate MLP and its learned residual |
+| `radial` | Two channels, scaled radius and angle |
+| `linear` | Two channels, x and y |
+
+`coord_num_freq` must be a positive integer and only affects `sinusoidal`. Its fixed bands are `exp(linspace(0, 4, coord_num_freq))`. `coord_normalize` applies L2 normalization across the positional channels at each pixel. It does not scale the image channels. The visual stem still outputs 48 channels in every mode.
+
+Manifests and evaluation receipts record the effective coordinate settings and channel count. Evaluation checks that both saved Q-networks match the manifest, including the restored band values for sinusoidal mode. Older v1 runs without these settings retain the original four-band normalized sinusoidal path.
+
 Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.
 
 ```sh

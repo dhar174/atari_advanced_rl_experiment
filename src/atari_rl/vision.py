@@ -1,7 +1,6 @@
 """Reference visual stack from cells 8–10 of AtariCNN_EX.ipynb.
 
-The notebook remains the source record for all dormant modes. This extraction
-does not repair them. The active feedforward contract is tested separately.
+The notebook remains the source record for the active and dormant modes.
 """
 import math
 
@@ -11,9 +10,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
+from .coordinates import (
+    DEFAULT_COORD_MODE, DEFAULT_COORD_NORMALIZE, DEFAULT_COORD_NUM_FREQ, describe_coordinate_encoding,
+)
 from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
 
 _base_coord_cache = {}
+
+
+def sinusoidal_frequency_bands(
+    num_freq: int,
+    *,
+    dtype: torch.dtype | None = None,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Return the fixed CoordConv frequency schedule, in band order."""
+    return torch.exp(torch.linspace(0, 4, num_freq, dtype=dtype, device=device))
+
 
 class CoordConv2d(nn.Module):
     def __init__(
@@ -24,15 +37,16 @@ class CoordConv2d(nn.Module):
         stride=1,
         padding=0,
         groups=1,
-        mode="sinusoidal",
-        num_freq=4,
-        normalize=True,
+        mode=DEFAULT_COORD_MODE,
+        num_freq=DEFAULT_COORD_NUM_FREQ,
+        normalize=DEFAULT_COORD_NORMALIZE,
     ):
         super().__init__()
-        conv_input_channels = in_channels + 16  # Adjust for higher pos_embedding
+        settings = describe_coordinate_encoding(mode, num_freq, normalize)
+        self.position_channels = settings["position_channels"]
 
         self.conv = nn.Conv2d(
-            conv_input_channels,
+            in_channels + self.position_channels,
             out_channels,
             kernel_size,
             stride,
@@ -42,8 +56,6 @@ class CoordConv2d(nn.Module):
         self.mode = mode
         self.normalize = normalize
         self.num_freq = num_freq
-        # self.layer_norm = nn.LayerNorm(2) if normalize else None
-        assert mode in {"learnable","sinusoidal","radial"}
         if mode == "learnable":
             self.coord_mlp = nn.Sequential(
                 nn.Linear(2, 64),
@@ -63,13 +75,11 @@ class CoordConv2d(nn.Module):
             self.residual_mlp = nn.Sequential(
                 nn.Linear(16, 64), nn.SiLU(), nn.Linear(64, 16)
             )
+            # Preserve the original learnable state dict. Forward uses L2 normalization.
             self.layer_norm = nn.LayerNorm(2) if normalize else None
 
         elif mode == "sinusoidal":
-            # Multiple frequency bands
-            self.freq_bands = nn.Parameter(
-                torch.exp(torch.linspace(0, 4, num_freq)), requires_grad=False
-            )
+            self.freq_bands = nn.Parameter(sinusoidal_frequency_bands(num_freq), requires_grad=False)
         elif mode == "radial":
             self.scale = nn.Parameter(torch.tensor(1.0))
 
@@ -107,19 +117,15 @@ class CoordConv2d(nn.Module):
         b, _, h, w = coords.shape
         flat_coords = coords.permute(0, 2, 3, 1).reshape(-1, 2)
         encoded = self.coord_mlp(flat_coords)
-        residual = self.residual_mlp(flat_coords)
-        encoded = encoded + residual
-        return encoded.reshape(b, h, w, 16).permute(
-            0, 3, 1, 2
-        )  # Updated to 16 channels
+        encoded = encoded + self.residual_mlp(encoded)
+        return encoded.reshape(b, h, w, self.position_channels).permute(0, 3, 1, 2)
 
     def encode_sinusoidal(self, coords):
         encoded = []
         for freq in self.freq_bands:
             encoded.append(torch.sin(coords * freq * math.pi))
             encoded.append(torch.cos(coords * freq * math.pi))
-        encoded = torch.cat(encoded, dim=1)
-        return encoded[:, :16]  # Take first 16 channels
+        return torch.cat(encoded, dim=1)
 
     def encode_radial(self, coords):
         r = torch.sqrt(coords[:, 0] ** 2 + coords[:, 1] ** 2) * self.scale
@@ -137,18 +143,10 @@ class CoordConv2d(nn.Module):
             pos_encoding = self.encode_radial(coords)
         else:  # linear
             pos_encoding = coords
-        if self.mode == "learnable" and self.normalize:
-            pos_encoding = F.normalize(
-                pos_encoding, p=2, dim=1
-            )  # Normalize across channel dimension
-        elif self.normalize:
-            pos_encoding = F.normalize(
-                pos_encoding, p=2, dim=1
-            )  # Normalize across channel dimension
-            # Reshape for LayerNorm
-            # pos_encoding = pos_encoding.permute(0, 2, 3, 1)  # [B, H, W, 2]
-            # pos_encoding = self.layer_norm(pos_encoding)
-            # pos_encoding = pos_encoding.permute(0, 3, 1, 2)  # [B, 2, H, W]
+        if self.normalize:
+            # The default epsilon underflows to zero in float16 on a zero vector.
+            eps = torch.finfo(torch.float16).tiny if pos_encoding.dtype == torch.float16 else 1e-12
+            pos_encoding = F.normalize(pos_encoding, p=2, dim=1, eps=eps)
 
         x = torch.cat([x, pos_encoding], dim=1)
         return self.conv(x)
@@ -467,16 +465,21 @@ class AtariCNN_Final(nn.Module):
         rnn_type="LSTM",  # could be GRU
         rnn_hidden_size=512,
         features_dim=512,
-        learnable_init: bool = False
+        learnable_init: bool = False,
+        *,
+        coord_mode=DEFAULT_COORD_MODE,
+        coord_num_freq=DEFAULT_COORD_NUM_FREQ,
+        coord_normalize=DEFAULT_COORD_NORMALIZE,
     ):
         super().__init__()
         self.use_rnn = use_rnn
         self.rnn_type = rnn_type
         self.rnn_hidden_size = rnn_hidden_size
-        initial_channels = 48  # 32 + 16 from positional embedding
+        initial_channels = 48  # Fixed visual stem output width for every coordinate mode.
         # Initial CoordConv
         self.coord_conv = CoordConv2d(
-            n_input_channels, initial_channels, kernel_size=8, stride=4, padding=0
+            n_input_channels, initial_channels, kernel_size=8, stride=4, padding=0,
+            mode=coord_mode, num_freq=coord_num_freq, normalize=coord_normalize,
         )
         self.gn_initial = nn.GroupNorm(num_groups=4, num_channels=initial_channels)
         self.dropout2d = nn.Dropout2d(p=p_dropout)  # Apply Dropout2d here
@@ -808,6 +811,10 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         use_rnn=False,
         rnn_type="LSTM",
         rnn_hidden_size=512,
+        *,
+        coord_mode=DEFAULT_COORD_MODE,
+        coord_num_freq=DEFAULT_COORD_NUM_FREQ,
+        coord_normalize=DEFAULT_COORD_NORMALIZE,
     ):
         if features_dim <= 0 or features_dim is None:
             raise ValueError("features_dim must be a positive integer.")
@@ -835,6 +842,9 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
             rnn_type=rnn_type,
             rnn_hidden_size=rnn_hidden_size,
             features_dim=features_dim,
+            coord_mode=coord_mode,
+            coord_num_freq=coord_num_freq,
+            coord_normalize=coord_normalize,
         )
         # The standalone extractor sizes from either declared Box encoding.
         sizing_encoding: PixelEncoding

@@ -38,6 +38,9 @@ num_heads = 8
 ff_dim = 512
 p_dropout = 0.1
 use_rnn = false
+coord_mode = "sinusoidal"
+coord_num_freq = 4
+coord_normalize = true
 
 [dqn]
 learning_rate = 0.0001
