@@ -87,6 +87,31 @@ def test_trainable_encoding_gradients(mode, normalize):
         assert any(torch.count_nonzero(grad).item() for grad in grads)
 
 
+@pytest.mark.parametrize("mode,scale", [("linear", None), ("radial", 0.0), ("radial", 1.0)])
+def test_normalized_float16_zero_coordinates_stay_finite(mode, scale):
+    torch.manual_seed(42)
+    layer = CoordConv2d(4, 8, 3, mode=mode).half()
+    if scale is not None:
+        with torch.no_grad():
+            layer.scale.fill_(scale)
+    # An odd grid has a center at exactly (0, 0), even with a nonzero radial scale.
+    pixels = torch.rand(3, 4, 5, 7, dtype=torch.float16, requires_grad=True)
+    output = layer(pixels)
+    assert output.dtype == torch.float16
+    assert output.isfinite().all()
+    output.float().square().mean().backward()
+    assert pixels.grad.isfinite().all()
+    assert all(param.grad.isfinite().all() for param in layer.parameters())
+
+
+def test_single_sinusoidal_band():
+    layer = CoordConv2d(4, 8, 1, num_freq=1, normalize=False)
+    frequencies = layer.freq_bands
+    assert torch.equal(frequencies, torch.tensor([1.0]))
+    assert layer.position_channels == 4
+    assert layer(torch.zeros(1, 4, 5, 7)).shape == (1, 8, 5, 7)
+
+
 @pytest.mark.parametrize("kwarg,value", [
     ("mode", "foo"), ("mode", []), ("num_freq", 0), ("num_freq", -1),
     ("num_freq", True), ("num_freq", 2.5), ("normalize", 1), ("normalize", "true"),
@@ -159,7 +184,16 @@ def test_real_sb3_update_and_receipt(tmp_path, monkeypatch, mode, num_freq, widt
     seeds = seeds_for(42)
     seed_process(seeds, "train")
     env = SyntheticImages()
-    model = build_model(env, config)
+    legacy_checkpoint = mode == "sinusoidal" and num_freq == 4
+    model_config = config
+    if legacy_checkpoint:
+        # SB3 restores the saved constructor kwargs as well as the state dict.
+        model_config = {
+            **config,
+            "model": {key: value for key, value in config["model"].items()
+                      if not key.startswith("coord_")},
+        }
+    model = build_model(env, model_config)
     model.set_logger(LossLogger(None, []))
     model.learn(total_timesteps=1)
     assert model.num_timesteps == model._n_updates == 1
@@ -186,7 +220,8 @@ def test_real_sb3_update_and_receipt(tmp_path, monkeypatch, mode, num_freq, widt
     assert json.loads(output.read_text()) == receipt
     assert receipt["coordinate_encoding"] == expected
     assert receipt["episodes"][0]["return"] == 2.5
-    if mode == "sinusoidal" and num_freq == 4:
+    if legacy_checkpoint:
+        assert loaded.policy_kwargs["features_extractor_kwargs"] == model_config["model"]
         manifest["config"].pop("coordinate_encoding")
         for key in ("coord_mode", "coord_num_freq", "coord_normalize"):
             manifest["config"]["model"].pop(key)
@@ -207,3 +242,33 @@ def test_real_sb3_update_and_receipt(tmp_path, monkeypatch, mode, num_freq, widt
             evaluate_checkpoint(tmp_path, tmp_path / "bad-declaration.json", episodes=1, mode="deterministic")
     assert digest(tmp_path / checkpoint["path"]) == checkpoint["sha256"]
     model.get_env().close()
+
+
+@pytest.mark.parametrize("network_name,label", [("q_net", "online"), ("q_net_target", "target")])
+def test_evaluation_rejects_different_saved_fourier_bands(tmp_path, monkeypatch, network_name, label):
+    config = load_config(CONFIG, "legacy", "smoke")
+    config["model"].update(features_dim=16, d_model=16, ff_dim=32, num_heads=4)
+    config["budget"]["buffer_size"] = 4
+    seeds = seeds_for(42)
+    seed_process(seeds, "train")
+    model = build_model(SyntheticImages(), config)
+    network = getattr(model, network_name)
+    # Keep the constructor settings and tensor shape, but store a different spectrum.
+    with torch.no_grad():
+        network.features_extractor.cnn.coord_conv.freq_bands.copy_(
+            torch.tensor([1.0, 2.0, 3.0, 4.0])
+        )
+    checkpoint = save_checkpoint(model, tmp_path / "checkpoint.zip")
+    model.get_env().close()
+    manifest = {
+        "schema_version": 1, "run_id": "different-bands", "config": config, "seeds": seeds,
+        "training": {"status": "completed", "checkpoint": checkpoint},
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(
+        "atari_rl.evaluation.make_env", lambda *args, **kwargs: (SyntheticImages(), {}, None)
+    )
+    output = tmp_path / "evaluation.json"
+    with pytest.raises(ValueError, match=f"{label} checkpoint coordinate frequency bands"):
+        evaluate_checkpoint(tmp_path, output, episodes=1, mode="deterministic")
+    assert json.loads(output.read_text())["status"] == "failed"

@@ -56,9 +56,9 @@ The `[model]` settings `coord_mode`, `coord_num_freq`, and `coord_normalize` def
 | `radial` | Two channels, scaled radius and angle |
 | `linear` | Two channels, x and y |
 
-`coord_num_freq` must be a positive integer and only affects `sinusoidal`. `coord_normalize` applies L2 normalization across the positional channels at each pixel. It does not scale the image channels. The visual stem still outputs 48 channels in every mode.
+`coord_num_freq` must be a positive integer and only affects `sinusoidal`. Its fixed bands are `exp(linspace(0, 4, coord_num_freq))`. `coord_normalize` applies L2 normalization across the positional channels at each pixel. It does not scale the image channels. The visual stem still outputs 48 channels in every mode.
 
-Manifests and evaluation receipts record the effective coordinate settings and channel count. Evaluation checks that both saved Q-networks match the manifest. Older v1 runs without these settings retain the original four-band normalized sinusoidal path.
+Manifests and evaluation receipts record the effective coordinate settings and channel count. Evaluation checks that both saved Q-networks match the manifest, including the restored band values for sinusoidal mode. Older v1 runs without these settings retain the original four-band normalized sinusoidal path.
 
 Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.
 

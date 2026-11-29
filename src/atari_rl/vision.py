@@ -17,6 +17,17 @@ from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
 
 _base_coord_cache = {}
 
+
+def sinusoidal_frequency_bands(
+    num_freq: int,
+    *,
+    dtype: torch.dtype | None = None,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Return the fixed CoordConv frequency schedule, in band order."""
+    return torch.exp(torch.linspace(0, 4, num_freq, dtype=dtype, device=device))
+
+
 class CoordConv2d(nn.Module):
     def __init__(
         self,
@@ -64,13 +75,11 @@ class CoordConv2d(nn.Module):
             self.residual_mlp = nn.Sequential(
                 nn.Linear(16, 64), nn.SiLU(), nn.Linear(64, 16)
             )
+            # Preserve the original learnable state dict. Forward uses L2 normalization.
             self.layer_norm = nn.LayerNorm(2) if normalize else None
 
         elif mode == "sinusoidal":
-            # Multiple frequency bands
-            self.freq_bands = nn.Parameter(
-                torch.exp(torch.linspace(0, 4, num_freq)), requires_grad=False
-            )
+            self.freq_bands = nn.Parameter(sinusoidal_frequency_bands(num_freq), requires_grad=False)
         elif mode == "radial":
             self.scale = nn.Parameter(torch.tensor(1.0))
 
@@ -135,7 +144,9 @@ class CoordConv2d(nn.Module):
         else:  # linear
             pos_encoding = coords
         if self.normalize:
-            pos_encoding = F.normalize(pos_encoding, p=2, dim=1)
+            # The default epsilon underflows to zero in float16 on a zero vector.
+            eps = torch.finfo(torch.float16).tiny if pos_encoding.dtype == torch.float16 else 1e-12
+            pos_encoding = F.normalize(pos_encoding, p=2, dim=1, eps=eps)
 
         x = torch.cat([x, pos_encoding], dim=1)
         return self.conv(x)

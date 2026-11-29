@@ -14,6 +14,7 @@ from .config import resolve_dqn_image_preprocessing
 from .coordinates import CoordinateEncoding, describe_coordinate_encoding, resolve_model_coordinates
 from .protocol import make_env
 from .training import seed_process, validate_dqn_image_space
+from .vision import sinusoidal_frequency_bands
 
 
 def collect_episodes(env, policy, *, episodes: int, seed: int, deterministic: bool) -> list[dict]:
@@ -84,6 +85,15 @@ def checkpoint_coordinate_encoding(model: DQN, config: dict) -> CoordinateEncodi
             or layer.conv.in_channels != model.observation_space.shape[0] + layer.position_channels
         ):
             raise ValueError(f"{name} checkpoint coordinate encoding does not match its manifest")
+        if actual["mode"] == "sinusoidal":
+            bands = layer.freq_bands
+            expected_bands = sinusoidal_frequency_bands(
+                actual["num_freq"], dtype=bands.dtype, device=bands.device,
+            )
+            if bands.shape != expected_bands.shape or not torch.allclose(
+                bands, expected_bands, rtol=1e-6, atol=0.0,
+            ):
+                raise ValueError(f"{name} checkpoint coordinate frequency bands do not match its manifest")
     return expected
 
 
