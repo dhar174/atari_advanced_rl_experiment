@@ -272,3 +272,84 @@ def test_evaluation_rejects_different_saved_fourier_bands(tmp_path, monkeypatch,
     with pytest.raises(ValueError, match=f"{label} checkpoint coordinate frequency bands"):
         evaluate_checkpoint(tmp_path, output, episodes=1, mode="deterministic")
     assert json.loads(output.read_text())["status"] == "failed"
+
+
+@pytest.mark.parametrize("target_interval", [2, 2.0])
+def test_evaluation_accepts_sb3_soft_target_band_rounding(tmp_path, monkeypatch, target_interval):
+    config = load_config(CONFIG, "legacy", "smoke")
+    config["model"].update(features_dim=16, d_model=16, ff_dim=32, num_heads=4)
+    config["budget"].update(buffer_size=8, learning_starts=63)
+    config["dqn"].update(
+        batch_size=1, train_freq=64, tau=0.001, target_update_interval=target_interval,
+    )
+    seeds = seeds_for(42)
+    seed_process(seeds, "train")
+    model = build_model(SyntheticImages(), config)
+    model.set_logger(LossLogger(None, []))
+    model.learn(total_timesteps=64)
+    assert model.num_timesteps == 64 and model._n_updates == 1
+    online = model.q_net.features_extractor.cnn.coord_conv.freq_bands
+    target = model.q_net_target.features_extractor.cnn.coord_conv.freq_bands
+    assert not torch.equal(online, target)
+
+    manifest = {
+        "schema_version": 1, "run_id": "soft-target-bands", "config": config, "seeds": seeds,
+        "training": {"status": "completed", "checkpoint": save_checkpoint(model, tmp_path / "checkpoint.zip")},
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(
+        "atari_rl.evaluation.make_env", lambda *args, **kwargs: (SyntheticImages(), {}, None)
+    )
+    receipt = evaluate_checkpoint(tmp_path, tmp_path / "evaluation.json", episodes=1, mode="deterministic")
+    assert receipt["coordinate_encoding"] == config["coordinate_encoding"]
+
+    with torch.no_grad():
+        target.copy_(torch.tensor([1.0, 2.0, 3.0, 4.0]))
+    manifest["training"]["checkpoint"] = save_checkpoint(model, tmp_path / "different.zip")
+    model.get_env().close()
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="target checkpoint coordinate frequency bands"):
+        evaluate_checkpoint(tmp_path, tmp_path / "different.json", episodes=1, mode="deterministic")
+
+
+@pytest.mark.parametrize("num_freq,index,tau,rounded", [
+    (64, 11, 5.929161872586519e-8, (2.010558605194092, 2.010436773300171)),
+    (8, 6, 7.114072104741354e-7, (30.832565307617188, 30.831588745117188)),
+])
+def test_evaluation_accepts_soft_target_bands_from_other_cpu_dispatch(
+    tmp_path, monkeypatch, num_freq, index, tau, rounded,
+):
+    config = load_config(CONFIG, "legacy", "smoke")
+    config["model"].update(
+        features_dim=16, d_model=16, ff_dim=32, num_heads=4, coord_num_freq=num_freq,
+    )
+    config["coordinate_encoding"].update(num_freq=num_freq, position_channels=4 * num_freq)
+    config["budget"].update(buffer_size=8, learning_starts=511, decisions=512)
+    config["dqn"].update(
+        batch_size=1, train_freq=512, target_update_interval=1,
+        tau=tau, exploration_final_eps=1.0,
+    )
+    seeds = seeds_for(42)
+    seed_process(seeds, "train")
+    model = build_model(SyntheticImages(), config)
+    model.set_logger(LossLogger(None, []))
+    model.learn(total_timesteps=512)
+    bands = model.q_net_target.features_extractor.cnn.coord_conv.freq_bands
+    # Results after 512 updates under NO AVX and AVX512. The second case hits
+    # a float32 midpoint, where an FP64 add then cast can double round.
+    alternate = max(rounded, key=lambda value: abs(value - bands[index].item()))
+    with torch.no_grad():
+        bands[index] = alternate
+    checkpoint = save_checkpoint(model, tmp_path / "checkpoint.zip")
+    model.get_env().close()
+    manifest = {
+        "schema_version": 1, "run_id": "other-cpu-bands", "config": config, "seeds": seeds,
+        "training": {"status": "completed", "checkpoint": checkpoint},
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(
+        "atari_rl.evaluation.make_env", lambda *args, **kwargs: (SyntheticImages(), {}, None)
+    )
+    receipt = evaluate_checkpoint(tmp_path, tmp_path / "evaluation.json", episodes=1, mode="deterministic")
+    assert receipt["coordinate_encoding"] == config["coordinate_encoding"]

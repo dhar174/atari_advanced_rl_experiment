@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from stable_baselines3 import DQN
+from stable_baselines3.common.utils import polyak_update
 from stable_baselines3.common.vec_env import VecEnv
 import torch
 
@@ -67,6 +68,71 @@ def collect_episodes(env, policy, *, episodes: int, seed: int, deterministic: bo
     return returns
 
 
+def _fused_band_add(scaled: torch.Tensor, product: torch.Tensor) -> torch.Tensor:
+    """Add an exact double-precision product and round once to float32."""
+    scaled64 = scaled.double()
+    total = scaled64 + product
+    # TwoSum recovers the part rounded away by the float64 addition. It only
+    # changes the float32 result when the rounded sum is at a float32 midpoint.
+    delta = total - scaled64
+    error = (scaled64 - (total - delta)) + (product - delta)
+    rounded = total.float()
+    rounded64 = rounded.double()
+    upper = total > rounded64
+    infinity = torch.full_like(rounded, torch.inf)
+    neighbor = torch.nextafter(rounded, torch.where(upper, infinity, -infinity))
+    midpoint = (rounded64 + neighbor.double()) * 0.5
+    use_neighbor = (total == midpoint) & (error != 0) & (upper == (error > 0))
+    return torch.where(use_neighbor, neighbor, rounded)
+
+
+def _expected_target_bands(
+    model: DQN, online_bands: torch.Tensor, *, add_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    if model.tau in (0.0, 1.0):
+        return online_bands
+    # SB3 applies Polyak updates to frozen Parameters too. Reproduce the rounding
+    # of the fixed bands using the cadence and rollout counter saved by DQN.
+    interval = max(model.target_update_interval // model.n_envs, 1)
+    updates = int(model._n_calls // interval)
+    expected = online_bands.detach().clone()
+    previous = torch.empty_like(expected)
+    addend = None
+    if add_dtype is not None:
+        alpha = online_bands.new_tensor(model.tau)
+        addend = online_bands.to(add_dtype) * alpha.to(add_dtype)
+    for _ in range(updates):
+        previous.copy_(expected)
+        if addend is None:
+            polyak_update((online_bands,), (expected,), model.tau)
+        else:
+            expected.mul_(1 - model.tau)
+            if add_dtype == torch.float64:
+                expected.copy_(_fused_band_add(expected, addend))
+            else:
+                expected.add_(addend)
+        if torch.equal(expected, previous):
+            break
+    return expected
+
+
+def _target_bands_match(model: DQN, online: torch.Tensor, target: torch.Tensor) -> bool:
+    if online.shape != target.shape:
+        return False
+    if torch.allclose(target, _expected_target_bands(model, online), rtol=1e-6, atol=0.0):
+        return True
+    if online.device.type != "cpu" or online.dtype != torch.float32 or not 0.0 < model.tau < 1.0:
+        return False
+    # CPU dispatch can fuse the final multiply-add or round the product first.
+    # Replay both variants for a moved checkpoint. SIMD tails can mix them.
+    separate = _expected_target_bands(model, online, add_dtype=torch.float32)
+    fused = _expected_target_bands(model, online, add_dtype=torch.float64)
+    return bool((
+        torch.isclose(target, separate, rtol=1e-6, atol=0.0)
+        | torch.isclose(target, fused, rtol=1e-6, atol=0.0)
+    ).all())
+
+
 def checkpoint_coordinate_encoding(model: DQN, config: dict) -> CoordinateEncoding:
     """Require the configured and saved online and target encodings to agree."""
     expected = resolve_model_coordinates(config["model"])
@@ -76,6 +142,7 @@ def checkpoint_coordinate_encoding(model: DQN, config: dict) -> CoordinateEncodi
     ):
         raise ValueError("manifest coordinate encoding does not match its model settings")
 
+    online_bands = None
     for name, network in (("online", model.q_net), ("target", model.q_net_target)):
         layer = network.features_extractor.cnn.coord_conv
         actual = describe_coordinate_encoding(layer.mode, layer.num_freq, layer.normalize)
@@ -87,13 +154,21 @@ def checkpoint_coordinate_encoding(model: DQN, config: dict) -> CoordinateEncodi
             raise ValueError(f"{name} checkpoint coordinate encoding does not match its manifest")
         if actual["mode"] == "sinusoidal":
             bands = layer.freq_bands
-            expected_bands = sinusoidal_frequency_bands(
-                actual["num_freq"], dtype=bands.dtype, device=bands.device,
-            )
-            if bands.shape != expected_bands.shape or not torch.allclose(
-                bands, expected_bands, rtol=1e-6, atol=0.0,
-            ):
-                raise ValueError(f"{name} checkpoint coordinate frequency bands do not match its manifest")
+            if online_bands is None:
+                expected_bands = sinusoidal_frequency_bands(
+                    actual["num_freq"], dtype=bands.dtype, device=bands.device,
+                )
+                matches = bands.shape == expected_bands.shape and torch.allclose(
+                    bands, expected_bands, rtol=1e-6, atol=0.0,
+                )
+            else:
+                matches = _target_bands_match(model, online_bands, bands)
+            if not matches:
+                raise ValueError(
+                    f"{name} checkpoint coordinate frequency bands do not match its manifest"
+                )
+            if name == "online":
+                online_bands = bands
     return expected
 
 
