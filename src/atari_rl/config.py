@@ -4,6 +4,7 @@ from pathlib import Path
 import tomllib
 
 from .coordinates import resolve_model_coordinates
+from .init_profiles import model_init_profile
 from .se_capacity import DEFAULT_SE_MODE, SE_MODEL_KEYS, resolve_model_se_capacity
 
 SEED_LABELS = (
@@ -48,20 +49,23 @@ def resolve_dqn_image_preprocessing(settings: dict | None) -> dict[str, str]:
     return expected
 
 
-def _validate_se_placement(value: object, path: tuple[str, ...] = ()) -> None:
+MODEL_ONLY_KEYS = SE_MODEL_KEYS | {"init_profile"}
+
+
+def _validate_model_placement(value: object, path: tuple[str, ...] = ()) -> None:
     if isinstance(value, dict):
         for key, child in value.items():
-            if key in SE_MODEL_KEYS and path != ("model",):
+            if key in MODEL_ONLY_KEYS and path != ("model",):
                 raise ValueError(f"{'.'.join((*path, key))} belongs in [model]")
-            _validate_se_placement(child, (*path, key))
+            _validate_model_placement(child, (*path, key))
     elif isinstance(value, list):
         for i, child in enumerate(value):
-            _validate_se_placement(child, (*path, str(i)))
+            _validate_model_placement(child, (*path, str(i)))
 
 
 def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     data = tomllib.loads(Path(path).read_text())
-    _validate_se_placement(data)
+    _validate_model_placement(data)
     if data["schema_version"] != 1:
         raise ValueError("unrecognized config schema")
     if protocol not in data["protocol"]:
@@ -75,6 +79,7 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
         raise ValueError("the reference profile is feedforward; recurrent integration is tracked separately")
     coordinate_encoding = resolve_model_coordinates(model)
     se_capacity = resolve_model_se_capacity(model)
+    model["init_profile"] = model_init_profile(model)
     model.setdefault("se_mode", DEFAULT_SE_MODE)
     model.update(
         coord_mode=coordinate_encoding["mode"],

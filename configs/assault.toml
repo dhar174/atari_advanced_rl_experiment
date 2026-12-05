@@ -42,6 +42,7 @@ coord_mode = "sinusoidal"
 coord_num_freq = 4
 coord_normalize = true
 se_mode = "expanded"
+init_profile = "role_aware"
 
 [dqn]
 learning_rate = 0.0001

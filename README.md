@@ -91,6 +91,32 @@ For direct Python callers of `SEBlock` or `ResidualGatedBlock`, rename the old
 multiplicative keyword `reduction_factor` to `channel_multiplier`. Positional
 multiplier calls retain their old meaning.
 
+### Initialization profiles
+
+`[model].init_profile = "role_aware"` is the default for new models. Each
+parameter has one owning policy. Ordinary convolutions and linear layers
+retain Kaiming-normal weights. Sigmoid gates, FiLM gamma and beta, SE output
+gates, and packed attention projections retain Xavier-normal weights and zero
+biases. Norm affine parameters start at one and zero. LSTM and GRU input and
+recurrent weights use Xavier-uniform and orthogonal initialization, respectively,
+with zero biases. Constructor-owned coordinate parameters, recurrent initial
+state, the wrapper projection, and SB3 Q-head are left alone.
+
+For a labeled initialization comparison, copy the pinned Assault TOML and
+set `init_profile = "near_identity_gates"` in its existing `[model]` table.
+Only the modulation paths change. Sigmoid gate weights use Xavier gain 0.1
+and bias `log(9)` so their initial output is near 0.9. FiLM beta also uses
+gain 0.1 but keeps a zero bias. The gate formulas and residual shortcut are
+unchanged. This is an experiment, not a claim of better Atari learning.
+
+Before rollout, `training.initialization` in the manifest records the profile,
+representative weights, and observed gates on three fixed inputs. It reports
+the fraction at or below 0.01 or at or above 0.99 as saturation. New evaluation
+receipts record the restored profile. Older v1 checkpoints without it are
+reported as `legacy_overwrite` and their saved weights are loaded unchanged.
+That provenance label is not selectable for new training. Fresh seeded
+weights are not expected to match the old overwrite behavior.
+
 ### Evaluate a saved checkpoint
 
 Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.

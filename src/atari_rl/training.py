@@ -95,6 +95,7 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
     try:
         run.phase("training", protocol=effective)
         model = build_model(env, config)
+        run.phase("training", initialization=model.q_net.features_extractor.cnn.initialization_diagnostics())
         if tensorboard:
             base = configure(str(run.path / "tensorboard"), ["tensorboard"])
             logger = LossLogger(base.get_dir(), base.output_formats)

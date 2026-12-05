@@ -14,6 +14,8 @@ from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from .coordinates import (
     DEFAULT_COORD_MODE, DEFAULT_COORD_NORMALIZE, DEFAULT_COORD_NUM_FREQ, describe_coordinate_encoding,
 )
+from .init_profiles import DEFAULT_INIT_PROFILE, NEAR_IDENTITY_INIT_PROFILE, validate_init_profile
+from .initialization import InitializationPlan, Rule, tensor_statistics
 from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
 from .se_capacity import (
     DEFAULT_SE_MODE, HISTORICAL_SE_MULTIPLIER, SE_STAGE_CHANNELS, positive_int, resolve_se_capacity,
@@ -455,6 +457,88 @@ class MultiScaleAttentionBlock(nn.Module):
 
         return fused
 
+def _sigmoid_gate(module: nn.Module) -> tuple[str, nn.Conv2d] | None:
+    if isinstance(module, GatedConv2d):
+        return "gate_conv", module.gate_conv
+    if isinstance(module, (FiLMGatedConv2d, FiLMGatedDWConv2d)):
+        return "film_gamma", module.film_gamma
+    if isinstance(module, SEBlock):
+        return "fc2", module.fc2
+    return None
+
+
+def _claim_deferred_optional(plan: InitializationPlan, path: str, module: nn.Module) -> None:
+    # Keep the original optional initialization branches pending the PyTorch
+    # attribute-contract repairs in #11. These types are not built by this CNN.
+    if isinstance(module, nn.Embedding):
+        plan.claim(module.weight, path, "xavier_normal")
+        if module.bias is not None:
+            plan.claim(module.bias, path, "constant", 0)
+    elif isinstance(module, nn.TransformerEncoderLayer):
+        for name in ("q_proj", "k_proj", "v_proj", "out_proj"):
+            projection = getattr(module.self_attn, name)
+            plan.claim(projection.weight, f"{path}.self_attn.{name}", "xavier_normal")
+            if projection.bias is not None:
+                plan.claim(projection.bias, f"{path}.self_attn.{name}", "constant", 0)
+
+
+def initialize_vision(root: nn.Module, profile: str = DEFAULT_INIT_PROFILE) -> None:
+    """Resolve each vision initialization role once, before touching weights."""
+    near_identity = validate_init_profile(profile) == NEAR_IDENTITY_INIT_PROFILE
+    gate_gain = 0.1 if near_identity else 1.0
+    gate_bias = math.log(9) if near_identity else 0.0
+    plan = InitializationPlan(root)
+    modules = tuple(root.named_modules())
+
+    def affine(module: nn.Module, owner: str, rule: Rule, *,
+               value: float = 1.0, bias: float = 0.0, fallback: bool = False) -> None:
+        if module.weight is not None:
+            plan.claim(module.weight, f"{owner}.weight", rule, value, fallback=fallback)
+        if module.bias is not None:
+            plan.claim(module.bias, f"{owner}.bias", "constant", bias, fallback=fallback)
+
+    for path, module in modules:
+        gate = _sigmoid_gate(module)
+        if gate is not None:
+            name, layer = gate
+            affine(layer, f"{path}.{name}", "xavier_normal", value=gate_gain, bias=gate_bias)
+        if isinstance(module, (GatedConv2d, FiLMGatedConv2d)):
+            affine(module.feature_conv, f"{path}.feature_conv", "kaiming")
+        elif isinstance(module, FiLMGatedDWConv2d):
+            affine(module.dw, f"{path}.dw", "kaiming")
+            affine(module.pw, f"{path}.pw", "kaiming")
+        elif isinstance(module, CoordConv2d):
+            affine(module.conv, f"{path}.conv", "kaiming")
+        elif isinstance(module, SEBlock):
+            affine(module.fc1, f"{path}.fc1", "kaiming")
+        if isinstance(module, (FiLMGatedConv2d, FiLMGatedDWConv2d)):
+            affine(module.film_beta, f"{path}.film_beta", "xavier_normal", value=gate_gain)
+        elif isinstance(module, nn.MultiheadAttention):
+            # The packed projection is used by the reference. A missing packed
+            # weight on split projections is still tracked separately in #11.
+            plan.claim(module.in_proj_weight, f"{path}.in_proj_weight", "xavier_normal")
+            if module.in_proj_bias is not None:
+                plan.claim(module.in_proj_bias, f"{path}.in_proj_bias", "constant", 0)
+            affine(module.out_proj, f"{path}.out_proj", "xavier_normal")
+        elif isinstance(module, (nn.LSTM, nn.GRU)):
+            for name, parameter in module.named_parameters(recurse=False):
+                if name.startswith("weight_ih"):
+                    plan.claim(parameter, f"{path}.{name}", "xavier_uniform")
+                elif name.startswith("weight_hh"):
+                    plan.claim(parameter, f"{path}.{name}", "orthogonal")
+                elif name.startswith("bias"):
+                    plan.claim(parameter, f"{path}.{name}", "constant", 0)
+        elif isinstance(module, (nn.Embedding, nn.TransformerEncoderLayer)):
+            _claim_deferred_optional(plan, path, module)
+
+    for path, module in modules:
+        if isinstance(module, (nn.Conv2d, nn.Linear)):
+            affine(module, path, "kaiming", fallback=True)
+        elif isinstance(module, (nn.GroupNorm, nn.LayerNorm)):
+            affine(module, path, "constant", fallback=True)
+    plan.apply()
+
+
 class AtariCNN_Final(nn.Module):
     """
     Combines:
@@ -484,8 +568,10 @@ class AtariCNN_Final(nn.Module):
         se_mode=DEFAULT_SE_MODE,
         se_reduction_ratio=None,
         se_hidden_channels=None,
+        init_profile=DEFAULT_INIT_PROFILE,
     ):
         super().__init__()
+        self.init_profile = validate_init_profile(init_profile)
         se_capacity = resolve_se_capacity(
             se_mode=se_mode, se_reduction_ratio=se_reduction_ratio,
             se_hidden_channels=se_hidden_channels,
@@ -576,150 +662,61 @@ class AtariCNN_Final(nn.Module):
         self._initialize_weights()
 
     def _initialize_weights(self):
-        for m in self.modules():
-            if isinstance(m, GatedConv2d):
-                nn.init.kaiming_normal_(m.feature_conv.weight, nonlinearity="relu")
-                if m.feature_conv.bias is not None:
-                    nn.init.constant_(m.feature_conv.bias, 0)
-                nn.init.xavier_normal_(m.gate_conv.weight)
-                if m.gate_conv.bias is not None:
-                    nn.init.constant_(m.gate_conv.bias, 0)
+        initialize_vision(self, self.init_profile)
 
-            elif isinstance(m, FiLMGatedConv2d):
-                nn.init.kaiming_normal_(m.feature_conv.weight, nonlinearity="relu")
-                if m.feature_conv.bias is not None:
-                    nn.init.constant_(m.feature_conv.bias, 0)
-                nn.init.xavier_normal_(m.film_gamma.weight)
-                if m.film_gamma.bias is not None:
-                    nn.init.constant_(m.film_gamma.bias, 0)
-                nn.init.xavier_normal_(m.film_beta.weight)
-                if m.film_beta.bias is not None:
-                    nn.init.constant_(m.film_beta.bias, 0)
+    def initialization_diagnostics(self) -> dict:
+        """Inspect the initial feedforward gates on a fixed, RNG-free image batch."""
+        anchor = self.coord_conv.conv.weight
+        grid = torch.arange(84 * 84, device=anchor.device).reshape(84, 84)
+        pattern = torch.stack((torch.zeros_like(grid), grid / (84 * 84 - 1), grid % 2))
+        channels = anchor.shape[1] - self.coord_conv.position_channels
+        sample = pattern[:, None].expand(-1, channels, -1, -1).to(dtype=anchor.dtype).contiguous()
+        gates = {}
+        handles = []
+        modules = tuple(self.named_modules())
+        training_flags = [(module, module.training) for _, module in modules]
+        attention_flags = [(module, module.record_attention) for _, module in modules
+                           if isinstance(module, SimpleAttentionBlock)]
 
-            elif isinstance(m, FiLMGatedDWConv2d):
-                nn.init.kaiming_normal_(m.dw.weight, nonlinearity="relu")
-                if m.dw.bias is not None:
-                    nn.init.constant_(m.dw.bias, 0)
-                nn.init.kaiming_normal_(m.pw.weight, nonlinearity="relu")
-                if m.pw.bias is not None:
-                    nn.init.constant_(m.pw.bias, 0)
-                nn.init.xavier_normal_(m.film_gamma.weight)
-                if m.film_gamma.bias is not None:
-                    nn.init.constant_(m.film_gamma.bias, 0)
-                nn.init.xavier_normal_(m.film_beta.weight)
-                if m.film_beta.bias is not None:
-                    nn.init.constant_(m.film_beta.bias, 0)
+        def capture(name):
+            def hook(_module, _inputs, output):
+                sigmoid = output.detach().sigmoid()
+                gates[name] = {
+                    **tensor_statistics(sigmoid),
+                    "saturation_fraction": ((sigmoid <= 0.01) | (sigmoid >= 0.99)).float().mean().item(),
+                }
+            return hook
 
-            elif isinstance(m, CoordConv2d):
-                # Assuming CoordConv is followed by ReLU
-                nn.init.kaiming_normal_(m.conv.weight, nonlinearity="relu")
-                if m.conv.bias is not None:
-                    nn.init.constant_(m.conv.bias, 0)
-
-            elif isinstance(m, SEBlock):
-                # Initialize fc1 (ReLU) with Kaiming Normal
-                nn.init.kaiming_normal_(m.fc1.weight, nonlinearity="relu")
-                if m.fc1.bias is not None:
-                    nn.init.constant_(m.fc1.bias, 0)
-
-                # Initialize fc2 (Sigmoid) with Xavier Normal
-                nn.init.xavier_normal_(m.fc2.weight)
-                if m.fc2.bias is not None:
-                    nn.init.constant_(m.fc2.bias, 0)
-
-            elif isinstance(m, nn.Conv2d):
-                # General Conv layers with ReLU - Be careful not to re-init parts of the above blocks if they were already handled
-                # But the above blocks don't inherit from Conv2d, they CONTAIN Conv2d.
-                # We should be careful. `self.modules()` is recursive.
-                # However, the custom blocks above are handled explicitly.
-                # We can check if the module `m` has already been initialized or if it's part of the above blocks.
-                # A simple heuristic: if we are inside one of the custom blocks, we've handled it.
-                # But `self.modules()` yields parents before children (usually).
-                # Actually, `self.modules()` yields all submodules.
-                # If we initialize the parent, do we initialize the children? Yes, by accessing .weight.
-                # But then the loop continues and yields the children (Conv2d).
-                # So we risk re-initializing.
-                # To avoid this, we can skip Conv2d if we know it's part of a custom block.
-                # Or, simplified: since we initialize `dw`, `pw`, `feature_conv` explicitly above, we can just rely on that.
-                # But `nn.Conv2d` here catches standard convs not in those blocks (like `proj_small`).
-                pass # Let's just handle specific layers or trust that re-init is consistent.
-                # Actually, safe way: specific inits above, generic below.
-                # If we want to avoid overwriting, we could check `if not hasattr(m, '_is_initialized')`.
-                # For now, let's stick to the previous logic which seemed to treat `nn.Conv2d` generically.
-                # BUT: The previous logic had `elif isinstance(m, nn.Conv2d)` which means if it matched the custom block, it wouldn't match this elif.
-                # Wait, custom blocks are NOT instances of nn.Conv2d. They inherit from nn.Module.
-                # The Conv2d INSIDE them are instances.
-                # So `self.modules()` yields CustomBlock -> Conv2d.
-                # Initialization happens on CustomBlock.
-                # Then Conv2d is yielded. It matches `isinstance(m, nn.Conv2d)`.
-                # So it gets re-initialized.
-                # This is fine as long as the initialization strategy is the same.
-                # Above we used Kaiming/Xavier. Below we use Kaiming.
-                # If we want different init for gates (Xavier), the generic Conv2d init (Kaiming) will OVERWRITE it.
-                # FIX: We should NOT generic init Conv2d if it's part of the special blocks.
-                # However, without traversing hierarchy, it's hard.
-                # Better approach: Don't iterate all modules for generic init. Just init specific named layers in __init__ or use named_modules.
-                # For this fix, I will stick to the user's pattern but try to avoid re-init destruction.
-                nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
-                if m.bias is not None:
-                    nn.init.constant_(m.bias, 0)
-
-            elif isinstance(m, nn.Linear):
-                # General Linear layers, assuming ReLU or similar activations
-                nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
-                if m.bias is not None:
-                    nn.init.constant_(m.bias, 0)
-
-            elif isinstance(m, nn.GroupNorm) or isinstance(m, nn.LayerNorm):
-                # Normalize layers with learnable affine parameters
-                nn.init.constant_(m.weight, 1)
-                nn.init.constant_(m.bias, 0)
-
-
-            elif isinstance(m, nn.Embedding):
-                # Initialize embedding layers with Xavier Normal
-                nn.init.xavier_normal_(m.weight)
-                if m.bias is not None:
-                    nn.init.constant_(m.bias, 0)
-
-            elif isinstance(m, nn.Dropout2d):
-                # Dropout layers do not require weight initialization
-                pass
-            elif isinstance(m, nn.Parameter):
-                 pass # handled by parent
-            elif isinstance(m, nn.MultiheadAttention):
-                # Initialize Query, Key, Value, and Output Projection weights with Xavier Normal
-                nn.init.xavier_normal_(m.in_proj_weight)
-                if m.in_proj_bias is not None:
-                    nn.init.constant_(m.in_proj_bias, 0)
-
-                nn.init.xavier_normal_(m.out_proj.weight)
-                if m.out_proj.bias is not None:
-                    nn.init.constant_(m.out_proj.bias, 0)
-            elif isinstance(m, nn.TransformerEncoderLayer):
-                # Initialize transformer encoder layers
-                nn.init.xavier_normal_(m.self_attn.q_proj.weight)
-                nn.init.xavier_normal_(m.self_attn.k_proj.weight)
-                nn.init.xavier_normal_(m.self_attn.v_proj.weight)
-                nn.init.xavier_normal_(m.self_attn.out_proj.weight)
-                if m.self_attn.q_proj.bias is not None:
-                    nn.init.constant_(m.self_attn.q_proj.bias, 0)
-                if m.self_attn.k_proj.bias is not None:
-                    nn.init.constant_(m.self_attn.k_proj.bias, 0)
-                if m.self_attn.v_proj.bias is not None:
-                    nn.init.constant_(m.self_attn.v_proj.bias, 0)
-                if m.self_attn.out_proj.bias is not None:
-                    nn.init.constant_(m.self_attn.out_proj.bias, 0)
-
-            # Initialize RNN layers if present
-            if self.use_rnn and isinstance(m, (nn.LSTM, nn.GRU)):
-                for name, param in m.named_parameters():
-                    if "weight_ih" in name:
-                        nn.init.xavier_uniform_(param)
-                    elif "weight_hh" in name:
-                        nn.init.orthogonal_(param)
-                    elif "bias" in name:
-                        nn.init.constant_(param, 0)
+        try:
+            self.eval()
+            for module, _ in attention_flags:
+                module.record_attention = False
+            for path, module in modules:
+                gate = _sigmoid_gate(module)
+                if gate is not None:
+                    name, layer = gate
+                    handles.append(layer.register_forward_hook(capture(f"{path}.{name}")))
+            with torch.no_grad():
+                self(sample)
+        finally:
+            for handle in handles:
+                handle.remove()
+            for module, flag in attention_flags:
+                module.record_attention = flag
+            for module, flag in training_flags:
+                module.training = flag
+        parameters = dict(self.named_parameters())
+        representative = (
+            "coord_conv.conv.weight", "block1.gconv1.film_gamma.weight",
+            "block1.gconv1.film_beta.weight", "block1.se.fc2.weight",
+            "attention_block.attn_small.mha.out_proj.weight",
+        )
+        return {
+            "profile": self.init_profile,
+            "input_batch": sample.shape[0],
+            "gates": gates,
+            "parameters": {name: tensor_statistics(parameters[name]) for name in representative},
+        }
 
     def forward(self, x, hidden=None):
         """
@@ -842,6 +839,7 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         se_mode=DEFAULT_SE_MODE,
         se_reduction_ratio=None,
         se_hidden_channels=None,
+        init_profile=DEFAULT_INIT_PROFILE,
     ):
         if features_dim <= 0 or features_dim is None:
             raise ValueError("features_dim must be a positive integer.")
@@ -875,6 +873,7 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
             se_mode=se_mode,
             se_reduction_ratio=se_reduction_ratio,
             se_hidden_channels=se_hidden_channels,
+            init_profile=init_profile,
         )
         # The standalone extractor sizes from either declared Box encoding.
         sizing_encoding: PixelEncoding
