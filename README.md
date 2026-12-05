@@ -64,6 +64,9 @@ Manifests and evaluation receipts record the effective coordinate settings and c
 
 The `[model]` settings choose the hidden width of each existing SE gate. They
 do not change the visual feature shape or the gate operation.
+To run a comparison, copy [the pinned Assault TOML](configs/assault.toml),
+edit its existing `[model]` table, and pass the copy to `--config`.
+Replace the existing `se_mode` line when selecting compact mode.
 
 | Settings | Hidden widths for blocks 1–3 | SE parameters per extractor |
 | --- | --- | ---: |

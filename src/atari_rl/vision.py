@@ -3,6 +3,7 @@
 The notebook remains the source record for the active and dormant modes.
 """
 import math
+from numbers import Real
 
 import numpy as np
 import torch
@@ -231,8 +232,8 @@ class SEBlock(nn.Module):
                  reduction_ratio=None, hidden_channels=None):
         super().__init__()
         positive_int(channels, "channels")
-        if (type(channel_multiplier) not in (int, float)
-                or not math.isfinite(channel_multiplier) or channel_multiplier <= 0):
+        if (not isinstance(channel_multiplier, Real) or isinstance(channel_multiplier, bool)
+                or not 0 < channel_multiplier < math.inf):
             raise ValueError("channel_multiplier must be finite and positive")
         if reduction_ratio is not None:
             positive_int(reduction_ratio, "reduction_ratio")

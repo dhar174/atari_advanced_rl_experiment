@@ -4,7 +4,7 @@ from pathlib import Path
 import tomllib
 
 from .coordinates import resolve_model_coordinates
-from .se_capacity import DEFAULT_SE_MODE, resolve_model_se_capacity
+from .se_capacity import DEFAULT_SE_MODE, SE_MODEL_KEYS, resolve_model_se_capacity
 
 SEED_LABELS = (
     "train_python", "train_numpy", "train_torch", "train_env", "train_action", "train_observation",
@@ -48,8 +48,20 @@ def resolve_dqn_image_preprocessing(settings: dict | None) -> dict[str, str]:
     return expected
 
 
+def _validate_se_placement(value: object, path: tuple[str, ...] = ()) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in SE_MODEL_KEYS and path != ("model",):
+                raise ValueError(f"{'.'.join((*path, key))} belongs in [model]")
+            _validate_se_placement(child, (*path, key))
+    elif isinstance(value, list):
+        for i, child in enumerate(value):
+            _validate_se_placement(child, (*path, str(i)))
+
+
 def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     data = tomllib.loads(Path(path).read_text())
+    _validate_se_placement(data)
     if data["schema_version"] != 1:
         raise ValueError("unrecognized config schema")
     if protocol not in data["protocol"]:

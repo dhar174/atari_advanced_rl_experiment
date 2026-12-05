@@ -11,7 +11,7 @@ import torch
 from atari_rl.config import load_config, seeds_for
 from atari_rl.evaluation import evaluate_checkpoint
 from atari_rl.training import LossLogger, build_model, save_checkpoint, seed_process
-from atari_rl.vision import AtariCNN_Final, SEBlock
+from atari_rl.vision import AtariCNN_Final, ResidualGatedBlock, SEBlock
 
 
 CONFIG = Path(__file__).resolve().parents[1] / "configs/assault.toml"
@@ -20,6 +20,10 @@ CASES = [
     ('se_mode = "compact"\n', "compact", (3, 4, 4), (339, 580, 580), 16),
     ('se_mode = "compact"\nse_reduction_ratio = 16\nse_hidden_channels = [7, 11, 19]\n',
      "explicit", (7, 11, 19), (727, 1483, 2515), None),
+]
+EXTRA_CASES = [
+    ('se_mode = "compact"\nse_reduction_ratio = 5\n', "compact", (9, 12, 12), (921, 1612, 1612), 5),
+    ('se_hidden_channels = [7, 11, 19]\n', "explicit", (7, 11, 19), (727, 1483, 2515), None),
 ]
 
 
@@ -75,6 +79,12 @@ def test_low_level_preserves_multipliers_and_accepts_explicit_width():
     assert SEBlock(64, reduction_ratio=16, hidden_channels=9).fc1.out_channels == 9
 
 
+@pytest.mark.parametrize("real_scalar", [np.float32, np.float64])
+def test_positional_multiplier_accepts_numpy_real_scalars(real_scalar):
+    assert SEBlock(64, real_scalar(0.25)).fc1.out_channels == 16
+    assert ResidualGatedBlock(16, 16, 1, 1, real_scalar(0.25)).se.fc1.out_channels == 4
+
+
 @pytest.mark.parametrize("settings,field", [
     ('se_mode = "other"\n', "se_mode"),
     ('se_mode = true\n', "se_mode"),
@@ -94,6 +104,21 @@ def test_low_level_preserves_multipliers_and_accepts_explicit_width():
 def test_invalid_toml_capacity(tmp_path, settings, field):
     with pytest.raises(ValueError, match=field):
         configuration(tmp_path, settings)
+
+
+@pytest.mark.parametrize("table,setting", [
+    ("", 'se_mode = "compact"'),
+    ("[dqn]\n", "se_reduction_ratio = 16"),
+    ("[budget.smoke]\n", "se_hidden_channels = [7, 11, 19]"),
+])
+def test_se_settings_must_be_in_model_table(tmp_path, table, setting):
+    path = tmp_path / "misplaced.toml"
+    source = CONFIG.read_text()
+    where = setting.split(" ", 1)[0]
+    source = source.replace(table, table + setting + "\n", 1) if table else setting + "\n" + source
+    path.write_text(source)
+    with pytest.raises(ValueError, match=rf"{where}.*\[model\]"):
+        load_config(path, "legacy", "smoke")
 
 
 def test_invalid_capacity_before_allocating(monkeypatch):
@@ -122,7 +147,7 @@ class Images(gym.Env):
         return np.full(self.observation_space.shape, self.steps, dtype=np.uint8), 1.25, self.steps == 2, False, {}
 
 
-@pytest.mark.parametrize("settings,mode,widths,counts,ratio", CASES)
+@pytest.mark.parametrize("settings,mode,widths,counts,ratio", CASES + EXTRA_CASES)
 def test_sb3_capacity_checkpoint_and_evaluation(tmp_path, monkeypatch, settings, mode, widths, counts, ratio):
     config = configuration(tmp_path, settings)
     config["model"].update(d_model=16, features_dim=16, ff_dim=32, num_heads=4)
@@ -170,8 +195,19 @@ def test_sb3_capacity_checkpoint_and_evaluation(tmp_path, monkeypatch, settings,
         write_manifest()
         legacy = evaluate_checkpoint(tmp_path, tmp_path / "legacy.json", episodes=1, mode="deterministic")
         assert legacy["se_capacity"] == expected
+        def unexpected(*args, **kwargs):
+            pytest.fail("created an evaluation environment with a null SE setting")
+        monkeypatch.setattr("atari_rl.evaluation.make_env", unexpected)
+        for key in ("se_reduction_ratio", "se_hidden_channels"):
+            config["model"] = {**model_config["model"], key: None}
+            write_manifest()
+            output = tmp_path / f"null-{key}.json"
+            with pytest.raises(ValueError, match=key):
+                evaluate_checkpoint(tmp_path, output, episodes=1, mode="deterministic")
+            failed = json.loads(output.read_text())
+            assert failed["status"] == "failed" and key in failed["reason"]["message"]
         return
-    if mode != "compact":
+    if mode != "compact" or ratio != 16:
         return
 
     def unexpected(*args, **kwargs):

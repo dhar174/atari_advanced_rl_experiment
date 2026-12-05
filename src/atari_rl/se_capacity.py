@@ -7,6 +7,7 @@ SE_STAGE_CHANNELS = (48, 64, 64)
 DEFAULT_SE_MODE = "expanded"
 DEFAULT_SE_REDUCTION_RATIO = 16
 HISTORICAL_SE_MULTIPLIER = 16
+SE_MODEL_KEYS = {"se_mode", "se_reduction_ratio", "se_hidden_channels", "reduction_factor"}
 
 
 class SEBlockCapacity(TypedDict):
@@ -76,6 +77,9 @@ def resolve_model_se_capacity(model: dict) -> SECapacity:
     """Use the same semantics for config, saved kwargs, and v1 defaults."""
     if "reduction_factor" in model:
         raise ValueError("reduction_factor is ambiguous. Use se_mode or se_hidden_channels.")
+    for name in ("se_reduction_ratio", "se_hidden_channels"):
+        if name in model and model[name] is None:
+            raise ValueError(f"{name} cannot be null. Omit the setting when it is not used.")
     return resolve_se_capacity(
         se_mode=model.get("se_mode", DEFAULT_SE_MODE),
         se_reduction_ratio=model.get("se_reduction_ratio"),
