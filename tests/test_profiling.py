@@ -14,6 +14,7 @@ from atari_rl.artifacts import Run, digest
 from atari_rl.__main__ import main
 from atari_rl.config import load_config, seeds_for
 from atari_rl.profiling import ProfileOptions, StageProfiler, instrument_dqn, stage_timer
+from atari_rl.resources import MemoryBackend, ResourceTelemetry
 from atari_rl.training import LossLogger, build_model, seed_process, train_reference
 
 
@@ -90,6 +91,8 @@ def test_stage_timer_synchronizes_before_clock_read_on_cuda():
     (["--profile-rollouts", "3"], "require --profile"),
     (["--profile", "--profile-rollouts", "0"], "positive integer"),
     (["--profile", "--profile-warmup-rollouts", "-1"], "nonnegative integer"),
+    (["--profile-min-headroom-percent", "5"], "require --profile"),
+    (["--profile", "--profile-min-headroom-percent", "nan"], "finite percentage"),
 ])
 def test_cli_rejects_invalid_profile_window(monkeypatch, capsys, args, message):
     monkeypatch.setattr(sys, "argv", [
@@ -198,6 +201,18 @@ def test_instrumented_sb3_matches_stock_and_captures_last_two_updates():
     assert steady["stages"]["logging"]["calls"] > 0
 
 
+def test_memory_profile_preserves_stock_behavior_and_bounds_stage_sampling():
+    backend = MemoryBackend(read=lambda _: None)
+    resources = ResourceTelemetry(5, backend=backend)
+    profile = StageProfiler(ProfileOptions(warmup_rollouts=1, rollouts=2), resources=resources)
+    assert_exact(run_toy(), run_toy(profile))
+    stages = resources.report()["phases"]["steady_state"]["stages"]
+    assert stages["backward"]["before"]["samples"] == 2
+    assert stages["backward"]["after"]["samples"] == 2
+    assert stages["optimizer_step"]["before"]["samples"] == 2
+    assert profile.phases["steady_state"]["stages"]["memory_probe"]["calls"] > 0
+
+
 def test_instrumentation_restores_even_if_training_raises():
     model = build_model(Images(), toy_config())
     original_step = model.env.step
@@ -260,6 +275,12 @@ def test_reference_profile_is_opt_in_and_linked(tmp_path, monkeypatch, enabled):
         assert receipt["run_id"] == manifest["run_id"]
         assert receipt["status"] == "completed" and receipt["coverage"] == "complete"
         assert receipt["source"] == manifest["source"]
+        resources = receipt["resources"]
+        assert resources["replay"]["initial"]["sampleable_transitions"] == 0
+        assert resources["replay"]["final"]["sampleable_transitions"] == 8
+        assert resources["sample_batch"]["max_transitions"] == 2
+        assert resources["optimizer"]["initial"]["bytes"] == 0 < resources["optimizer"]["final"]["bytes"]
+        assert resources["phases"]["setup"]["stages"]["model_construction"]["after"]["samples"] == 1
         assert manifest["training"]["profile"] == dict(path="profile.json", status="completed",
                                                         sha256=digest(path / "profile.json"))
         assert receipt["phases"]["finalization"]["stages"]["checkpoint_io"]["calls"] == 1
