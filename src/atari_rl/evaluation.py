@@ -18,7 +18,7 @@ from .init_profiles import LEGACY_INIT_PROVENANCE, model_init_profile
 from .model_widths import sb3_width_settings, validate_model_widths
 from .protocol import make_env
 from .se_capacity import SE_STAGE_CHANNELS, SECapacity, resolve_model_se_capacity
-from .training import reference_model_widths, seed_process, validate_dqn_image_space
+from .training import reference_model_dropout, reference_model_widths, seed_process, validate_dqn_image_space
 from .vision import SB3AtariCNN_Final, sinusoidal_frequency_bands
 
 
@@ -312,6 +312,12 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         record["coordinate_encoding"] = checkpoint_coordinate_encoding(model, manifest["config"])
         record["se_capacity"] = checkpoint_se_capacity(model, manifest["config"])
         record["initialization"] = {"profile": checkpoint_initialization_profile(model, manifest["config"])}
+        dropout = reference_model_dropout(model, manifest["config"])
+        training = manifest["training"]
+        if ("dropout" in training
+                and json.dumps(training["dropout"], sort_keys=True) != json.dumps(dropout, sort_keys=True)):
+            raise ValueError("manifest training dropout does not match the restored checkpoint")
+        record["dropout"] = dropout
         seed_process(seeds, "eval")
         model.action_space.seed(seeds["eval_policy_action"])
         env, effective, _ = make_env(manifest["config"]["protocol"], training=False, env_seed=seeds["eval_env"],

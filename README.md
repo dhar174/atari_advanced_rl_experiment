@@ -115,6 +115,40 @@ saved Q-networks prove that layout, reports the original
 and does not change the archive. Use `DQN.load` normally for new checkpoints
 and for older checkpoints where the wrapper did not expand the width.
 
+### Dropout roles
+
+Configure these probabilities in `[model]` or pass the same keyword
+arguments to the Python encoder or SB3 extractor. Values range from 0
+(no effect) to 1 (drop everything at that site during training).
+
+| Setting | Training path | Default |
+| --- | --- | --- |
+| `spatial_dropout` | Channel dropout after stem normalization and activation, before the first residual block | `0.0` to retain historical training behavior |
+| `residual_dropout` | Channel dropout inside all three residual branches, excluding shortcuts | `0.1` |
+| `attention_dropout` | Attention weights at all three scales | `p_dropout` |
+| `attention_mlp_dropout` | Feed-forward activations at all three attention scales | `p_dropout` |
+| `coord_mlp_dropout` | Three dropout layers in the learnable coordinate MLP, in order | `[0.1, 0.2, 0.1]` only in learnable mode |
+
+`p_dropout` remains the positional shorthand for both attention roles and
+defaults to `0.1`. Either role can override it independently. It does not
+set the stem, residual, or coordinate probabilities. The shorthand also
+retains the historical boolean endpoints. Set `spatial_dropout` explicitly
+to enable the previously unused stem path. To disable every ordinary dropout
+site, set all four scalar roles to zero, plus `coord_mlp_dropout = [0, 0, 0]`
+if using learnable coordinates.
+
+Ordinary dropout is inactive in eval mode. The native LSTM and GRU are
+single-layer cells without a separate recurrent dropout setting. Their
+visual encoder processes folded batch and time axes, so dropout samples
+across frames rather than sharing one mask for a sequence. This does not
+change NoisyNet.
+
+`dropout_diagnostics()` shows realized values. New manifests record resolved
+settings in `config.dropout` and actual settings in `training.dropout`.
+The evaluator checks both Q-networks and reports `dropout` in its receipt.
+Older run archives infer these values from their saved model settings,
+including the inactive stem path.
+
 ### Initialization profiles
 
 `[model].init_profile = "role_aware"` is the default for new models. Each

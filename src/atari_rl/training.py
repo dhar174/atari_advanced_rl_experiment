@@ -1,5 +1,6 @@
 """Run the original SB3 learner with an explicit smoke or historical-scale budget."""
 from contextlib import suppress
+import json
 import math
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import torch
 
 from .artifacts import digest
 from .config import resolve_dqn_image_preprocessing
+from .dropout import resolve_model_dropout
 from .model_widths import sb3_width_settings
 from .preprocessing import ATARI_CHW
 from .protocol import make_env
@@ -57,6 +59,20 @@ def reference_model_widths(model: DQN, requested_d_model: int | float) -> dict:
     if online != target:
         raise ValueError("online and target model widths do not agree")
     return dict(online, requested_d_model=requested_d_model)
+
+
+def reference_model_dropout(model: DQN, config: dict) -> dict:
+    """Verify effective settings and every dropout role in both Q-networks."""
+    expected = resolve_model_dropout(config["model"])
+    if "dropout" in config and json.dumps(config["dropout"], sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("config dropout does not match its model settings")
+    saved = resolve_model_dropout(model.policy_kwargs.get("features_extractor_kwargs", {}))
+    if saved != expected:
+        raise ValueError("checkpoint dropout settings do not match its model config")
+    for name, network in (("online", model.q_net), ("target", model.q_net_target)):
+        if network.features_extractor.cnn.dropout_diagnostics() != expected:
+            raise ValueError(f"{name} realized dropout does not match its model config")
+    return expected
 
 
 class LossLogger(Logger):
@@ -108,6 +124,7 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
         run.phase("training", model_widths=reference_model_widths(
             model, sb3_width_settings(config["model"])["d_model"],
         ))
+        run.phase("training", dropout=reference_model_dropout(model, config))
         run.phase("training", initialization=model.q_net.features_extractor.cnn.initialization_diagnostics())
         if tensorboard:
             base = configure(str(run.path / "tensorboard"), ["tensorboard"])
