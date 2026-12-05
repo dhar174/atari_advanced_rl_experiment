@@ -14,6 +14,7 @@ import torch
 
 from .artifacts import digest
 from .config import resolve_dqn_image_preprocessing
+from .model_widths import sb3_width_settings
 from .preprocessing import ATARI_CHW
 from .protocol import make_env
 from .vision import SB3AtariCNN_Final
@@ -47,6 +48,15 @@ def build_model(env, config: dict) -> DQN:
         buffer_size=config["budget"]["buffer_size"],
         learning_starts=config["budget"]["learning_starts"], **config["dqn"],
     )
+
+
+def reference_model_widths(model: DQN, requested_d_model: int) -> dict:
+    """Describe the realized encoder, requiring both Q-networks to agree."""
+    online = model.q_net.features_extractor.cnn.width_diagnostics()
+    target = model.q_net_target.features_extractor.cnn.width_diagnostics()
+    if online != target:
+        raise ValueError("online and target model widths do not agree")
+    return dict(online, requested_d_model=requested_d_model)
 
 
 class LossLogger(Logger):
@@ -95,6 +105,9 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
     try:
         run.phase("training", protocol=effective)
         model = build_model(env, config)
+        run.phase("training", model_widths=reference_model_widths(
+            model, sb3_width_settings(config["model"])["d_model"],
+        ))
         run.phase("training", initialization=model.q_net.features_extractor.cnn.initialization_diagnostics())
         if tensorboard:
             base = configure(str(run.path / "tensorboard"), ["tensorboard"])
