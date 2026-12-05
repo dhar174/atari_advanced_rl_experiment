@@ -48,7 +48,7 @@ def _unescape_mount(text):
 def _cgroup_directories(cgroup, mounts):
     group = next((Path(line[3:]) for line in (cgroup or "").splitlines() if line.startswith("0::/")), None)
     if group is None or ".." in group.parts:
-        return ()
+        return {}
     directories = {}
     for line in (mounts or "").splitlines():
         left, _, right = line.partition(" - ")
@@ -63,14 +63,17 @@ def _cgroup_directories(cgroup, mounts):
         if group.is_relative_to(root):
             relative = group.relative_to(root)
         elif root.parts[:2] == ("/", ".."):
-            # Mount roots above a cgroup namespace are reported with "/..".
-            relative = group.relative_to("/")
+            # "/.." identifies an ancestor of the cgroup namespace, not
+            # the namespace root itself. A sibling under this mount may
+            # have the same name as the namespace-relative group.
+            directories.setdefault(mount, "namespace_ancestor_only")
+            continue
         else:
             # Do not read the limits of a different mounted cgroup subtree.
             continue
         for inside in (relative, *relative.parents):
-            directories[mount / inside] = None
-    return tuple(directories)
+            directories[mount / inside] = "process_cgroup" if inside == relative else "ancestor"
+    return directories
 
 
 def _number(text):
@@ -98,7 +101,10 @@ class MemoryBackend:
             return None
 
     def set_device(self, device):
-        self.device = torch.device(device)
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", self.cuda.current_device())
+        self.device = device
 
     def reset_cuda_peak(self):
         if self.device.type != "cuda":
@@ -165,6 +171,9 @@ def tensor_storage(tensors):
     total, partial = 0, False
     for tensor in tensors:
         try:
+            if tensor.is_meta:
+                partial = True
+                continue
             storage = tensor.untyped_storage()
             size = storage.nbytes()
             key = (tensor.device, storage.data_ptr(), size)
@@ -205,7 +214,7 @@ def _array_backing(arrays, seen):
 
 
 def replay_storage(replay):
-    if not isinstance(replay, ReplayBuffer):
+    if not isinstance(replay, ReplayBuffer) or not isinstance(replay.observations, np.ndarray):
         return {"status": "unavailable", "reason": "unrecognized SB3 replay layout"}
     shared = replay.optimize_memory_usage
     seen = set()
@@ -245,7 +254,8 @@ class ResourceTelemetry:
         self.models = {}
         self.optimizer = {}
         self.replay = {}
-        self.batch = {"measured_batches": 0, "max_bytes": None, "max_transitions": None}
+        self.batch = {"measured_batches": 0, "partial_batches": 0, "unavailable_batches": 0,
+                      "max_bytes": None, "max_transitions": None}
         self._cycle_seen = set()
 
     def start_phase(self, phase):
@@ -280,8 +290,12 @@ class ResourceTelemetry:
             _aggregate({key: value for key, value in metrics.items() if not key.startswith("cuda.peak_")},
                        data["metrics"])
 
+    def bind_model_device(self, model):
+        parameter = next(model.q_net.parameters(), None)
+        self.backend.set_device(parameter.device if parameter is not None else model.device)
+
     def with_model(self, model, point):
-        self.backend.set_device(model.device)
+        self.bind_model_device(model)
         if not self.models:
             for name, module in (("online", model.q_net), ("target", model.q_net_target)):
                 self.models[name] = {
@@ -293,9 +307,9 @@ class ResourceTelemetry:
 
     def observe_batch(self, batch):
         storage = tensor_storage(_tree_tensors(batch))
-        if storage["bytes"] is not None:
+        if storage["status"] == "measured":
             self.batch["max_bytes"] = max(self.batch["max_bytes"] or 0, storage["bytes"])
-        self.batch["measured_batches"] += 1
+        self.batch[f"{storage['status']}_batches"] += 1
         self.batch["max_transitions"] = max(self.batch["max_transitions"] or 0, int(batch.actions.shape[0]))
 
     def report(self):
@@ -306,10 +320,13 @@ class ResourceTelemetry:
             for name, values in self.phases.get("steady_state", {}).get("headroom", {}).items()
         }
         bad = any(entry["status"] == "below_target" for entry in budgets.values())
+        missing_budgets = sorted({key for data in self.phases.values() for key in data["headroom"]} - budgets.keys())
         cuda_measured = sum(f"cuda.{name}" in metric_keys for name in CUDA_METRICS)
         cuda = self.backend.device.type == "cuda"
         cgroups = sorted(key.removesuffix(".limit_bytes") for key in metric_keys
                          if key.startswith("cgroup:") and key.endswith(".limit_bytes"))
+        scope_kinds = {f"cgroup:{path}": kind for path, kind in self.backend.cgroups.items()
+                       if f"cgroup:{path}" in cgroups}
         return {
             "host": {"status": "measured" if "host.rss_bytes" in metric_keys else "unavailable",
                      "unavailable_metrics": [name for name in HOST_METRICS if f"host.{name}" not in metric_keys]},
@@ -317,12 +334,15 @@ class ResourceTelemetry:
                 ("measured" if cuda_measured == len(CUDA_METRICS) else "partial" if cuda_measured else "unavailable")
                 if cuda else "not_applicable"),
                 "unavailable_metrics": [name for name in CUDA_METRICS if cuda and f"cuda.{name}" not in metric_keys]},
-            "cgroups": {"status": "measured" if cgroups else "no_readable_finite_budget", "scopes": cgroups},
+            "cgroups": {"status": "measured" if cgroups else "no_readable_finite_budget",
+                        "scopes": cgroups, "scope_kinds": scope_kinds},
             "models": self.models, "optimizer": self.optimizer, "replay": self.replay, "sample_batch": self.batch,
             "pinned_staging": {"status": "not_applicable", "bytes": None},
             "steady_state_headroom": {
                 "target_percent": self.target, "comparison": "minimum_observed_by_budget",
-                "budgets": budgets, "status": "unavailable" if not budgets else "below_target" if bad else "met",
+                "budgets": budgets, "unavailable_budgets": missing_budgets,
+                "status": ("unavailable" if not budgets else "below_target" if bad
+                           else "partial" if missing_budgets else "met"),
             },
             "phases": self.phases,
         }

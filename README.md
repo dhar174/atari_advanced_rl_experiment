@@ -75,9 +75,10 @@ The same `--profile` run measures memory. The `resources` section of
 `profile.json` reports online and target model storage, initialized optimizer
 storage, replay backing arrays, and the largest materialized replay sample
 observed in the profiled windows. Replay capacity is in **transitions**.
-Physical slots and sampleable transitions are separate for SB3's shared
-observation layout. Array and tensor backing bytes describe storage, not
-resident RAM or hypothetical attention allocations.
+Physical slots count written transition metadata and are reported separately
+from sampleable transitions for SB3's shared observation layout. Array and
+tensor backing bytes describe storage, not resident RAM or hypothetical
+attention allocations.
 
 Process RSS samples come from Linux procfs. Each window reports its sampled
 maximum, while the kernel high-water mark is labeled as process-lifetime.
@@ -92,6 +93,8 @@ once per profiling warm-up or steady-state window, not at nested stages.
 The minimum observed steady-state headroom is reported separately for host
 available RAM, each readable finite cgroup v2 budget, and CUDA driver memory
 where applicable. Host-wide free memory alone is not a process guarantee.
+A mount above the process cgroup namespace is labeled ancestor-only rather
+than treated as evidence of the leaf's limit.
 `--profile-min-headroom-percent` sets the reporting target and defaults to
 20. It does not stop training or change the batch size. Unmeasured or
 inapplicable storage is not counted as zero.

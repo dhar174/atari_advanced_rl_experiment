@@ -4,10 +4,11 @@ import sys
 from types import SimpleNamespace
 import weakref
 
-from gymnasium.spaces import Box, Discrete
+from gymnasium.spaces import Box, Dict, Discrete
 import numpy as np
 import pytest
-from stable_baselines3.common.buffers import ReplayBuffer
+from stable_baselines3.common.buffers import DictReplayBuffer, ReplayBuffer
+from stable_baselines3.common.type_aliases import ReplayBufferSamples
 import torch
 
 from atari_rl.resources import MemoryBackend, ResourceTelemetry, replay_storage, tensor_storage
@@ -168,3 +169,66 @@ def test_real_cuda_peak_counter_records_known_allocation():
     tensor = torch.empty(1024 * 1024, dtype=torch.float32, device=backend.device)
     metrics = backend.sample()["metrics"]
     assert metrics["cuda.peak_allocated_bytes"] >= before + tensor.numel() * tensor.element_size()
+
+
+def test_ancestor_cgroup_mount_does_not_guess_namespace_relative_leaf():
+    files = {
+        "/proc/self/cgroup": "0::/job\n",
+        "/proc/self/mountinfo": "1 0 0:1 /.. /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        "/sys/fs/cgroup/memory.current": "45",
+        "/sys/fs/cgroup/memory.max": "100",
+        "/sys/fs/cgroup/job/memory.current": "99",
+        "/sys/fs/cgroup/job/memory.max": "100",
+    }
+    r = ResourceTelemetry(20, backend=MemoryBackend(read=lambda path: files.get(str(path))))
+    r.start_phase("steady_state")
+    r.end_phase("steady_state")
+    report = r.report()
+    assert report["cgroups"]["scope_kinds"] == {"cgroup:/sys/fs/cgroup": "namespace_ancestor_only"}
+    assert report["steady_state_headroom"]["budgets"].keys() == {"cgroup:/sys/fs/cgroup"}
+
+
+def test_unrecognized_dict_replay_layout_is_not_measured_as_zero():
+    replay = DictReplayBuffer(8, Dict({"frames": Box(0, 255, (4, 5, 7), dtype=np.uint8)}),
+                              Discrete(3), device="cpu")
+    assert replay_storage(replay)["status"] == "unavailable"
+
+
+def test_virtual_storage_does_not_claim_backing_bytes_or_exact_batch_max():
+    meta = torch.empty((2, 4), device="meta")
+    actual = torch.ones((2, 4))
+    assert tensor_storage([meta])["bytes"] is None
+    assert tensor_storage([meta, actual])["status"] == "partial"
+    r = ResourceTelemetry(20, backend=MemoryBackend(read=lambda _: None))
+    r.observe_batch(ReplayBufferSamples(meta, actual[:, :1], actual, actual[:, :1], actual[:, :1]))
+    assert r.report()["sample_batch"]["partial_batches"] == 1
+    assert r.report()["sample_batch"]["max_bytes"] is None
+
+
+def test_known_budget_missing_during_steady_state_is_partial():
+    files = {
+        "/proc/meminfo": "MemTotal: 100 kB\nMemAvailable: 70 kB\n",
+        "/proc/self/cgroup": "0::/\n",
+        "/proc/self/mountinfo": "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        "/sys/fs/cgroup/memory.current": "45",
+        "/sys/fs/cgroup/memory.max": "100",
+    }
+    r = ResourceTelemetry(20, backend=MemoryBackend(read=lambda path: files.get(str(path))))
+    r.start_phase("setup")
+    r.end_phase("setup")
+    del files["/sys/fs/cgroup/memory.current"]
+    r.start_phase("steady_state")
+    r.end_phase("steady_state")
+    headroom = r.report()["steady_state_headroom"]
+    assert headroom["status"] == "partial"
+    assert headroom["unavailable_budgets"] == ["cgroup:/sys/fs/cgroup"]
+
+
+def test_unindexed_cuda_device_is_resolved_before_later_sampling():
+    class CUDA:
+        def current_device(self):
+            return 2
+
+    backend = MemoryBackend(read=lambda _: None, cuda=CUDA())
+    backend.set_device("cuda")
+    assert backend.device == torch.device("cuda:2")

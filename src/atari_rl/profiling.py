@@ -270,10 +270,12 @@ def instrument_dqn(model: dqn.DQN, profile: StageProfiler):
 
 def _install(model, profile, patches):
     role = ContextVar("sb3_profiling_role", default=None)
-    profile.device = torch.device(model.device).type
-    profile.device_clock = stage_timer(model.device, clock=profile.clock)
+    device = torch.device(model.device)
     if profile.resources is not None:
-        profile.resources.backend.set_device(model.device)
+        profile.resources.bind_model_device(model)
+        device = profile.resources.backend.device
+    profile.device = device.type
+    profile.device_clock = stage_timer(device, clock=profile.clock)
     pending = None
 
     def bind(obj, name, wrapper):
