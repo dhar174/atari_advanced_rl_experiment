@@ -15,7 +15,7 @@ from .coordinates import (
     DEFAULT_COORD_MODE, DEFAULT_COORD_NORMALIZE, DEFAULT_COORD_NUM_FREQ, describe_coordinate_encoding,
 )
 from .init_profiles import DEFAULT_INIT_PROFILE, NEAR_IDENTITY_INIT_PROFILE, validate_init_profile
-from .initialization import InitializationPlan, Rule, tensor_statistics
+from .initialization import InitializationPlan, Rule, claim_attention, claim_embedding, tensor_statistics
 from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
 from .se_capacity import (
     DEFAULT_SE_MODE, HISTORICAL_SE_MULTIPLIER, SE_STAGE_CHANNELS, positive_int, resolve_se_capacity,
@@ -467,21 +467,6 @@ def _sigmoid_gate(module: nn.Module) -> tuple[str, nn.Conv2d] | None:
     return None
 
 
-def _claim_deferred_optional(plan: InitializationPlan, path: str, module: nn.Module) -> None:
-    # Keep the original optional initialization branches pending the PyTorch
-    # attribute-contract repairs in #11. These types are not built by this CNN.
-    if isinstance(module, nn.Embedding):
-        plan.claim(module.weight, path, "xavier_normal")
-        if module.bias is not None:
-            plan.claim(module.bias, path, "constant", 0)
-    elif isinstance(module, nn.TransformerEncoderLayer):
-        for name in ("q_proj", "k_proj", "v_proj", "out_proj"):
-            projection = getattr(module.self_attn, name)
-            plan.claim(projection.weight, f"{path}.self_attn.{name}", "xavier_normal")
-            if projection.bias is not None:
-                plan.claim(projection.bias, f"{path}.self_attn.{name}", "constant", 0)
-
-
 def initialize_vision(root: nn.Module, profile: str = DEFAULT_INIT_PROFILE) -> None:
     """Resolve each vision initialization role once, before touching weights."""
     near_identity = validate_init_profile(profile) == NEAR_IDENTITY_INIT_PROFILE
@@ -514,12 +499,9 @@ def initialize_vision(root: nn.Module, profile: str = DEFAULT_INIT_PROFILE) -> N
         if isinstance(module, (FiLMGatedConv2d, FiLMGatedDWConv2d)):
             affine(module.film_beta, f"{path}.film_beta", "xavier_normal", value=gate_gain)
         elif isinstance(module, nn.MultiheadAttention):
-            # The packed projection is used by the reference. A missing packed
-            # weight on split projections is still tracked separately in #11.
-            plan.claim(module.in_proj_weight, f"{path}.in_proj_weight", "xavier_normal")
-            if module.in_proj_bias is not None:
-                plan.claim(module.in_proj_bias, f"{path}.in_proj_bias", "constant", 0)
-            affine(module.out_proj, f"{path}.out_proj", "xavier_normal")
+            # This includes Transformer encoder attention. The parent does not
+            # claim any weights, and its FF/norm children use the fallbacks below.
+            claim_attention(plan, path, module)
         elif isinstance(module, (nn.LSTM, nn.GRU)):
             for name, parameter in module.named_parameters(recurse=False):
                 if name.startswith("weight_ih"):
@@ -528,8 +510,8 @@ def initialize_vision(root: nn.Module, profile: str = DEFAULT_INIT_PROFILE) -> N
                     plan.claim(parameter, f"{path}.{name}", "orthogonal")
                 elif name.startswith("bias"):
                     plan.claim(parameter, f"{path}.{name}", "constant", 0)
-        elif isinstance(module, (nn.Embedding, nn.TransformerEncoderLayer)):
-            _claim_deferred_optional(plan, path, module)
+        elif isinstance(module, nn.Embedding):
+            claim_embedding(plan, path, module)
 
     for path, module in modules:
         if isinstance(module, (nn.Conv2d, nn.Linear)):

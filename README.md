@@ -102,6 +102,15 @@ recurrent weights use Xavier-uniform and orthogonal initialization, respectively
 with zero biases. Constructor-owned coordinate parameters, recurrent initial
 state, the wrapper projection, and SB3 Q-head are left alone.
 
+The same vision initializer also supports optional Embedding and Transformer
+encoder modules. A trainable embedding uses Xavier-normal weights and keeps
+its normalized padding row at zero. Frozen embeddings are left unchanged.
+Packed and split attention projections and optional learned key/value biases
+use Xavier-normal weights. Projection offsets start at zero when present.
+The Transformer attention child owns its attention parameters, and the
+existing Linear and LayerNorm rules cover its other parameters. These paths
+do not add modules to the pinned Assault model.
+
 For a labeled initialization comparison, copy the pinned Assault TOML and
 set `init_profile = "near_identity_gates"` in its existing `[model]` table.
 Only the modulation paths change. Sigmoid gate weights use Xavier gain 0.1
