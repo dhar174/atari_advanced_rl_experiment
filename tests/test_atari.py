@@ -41,8 +41,11 @@ def test_zero_noop_starts_are_supported(training):
 
 
 @pytest.mark.atari
-def test_real_timeout_bootstrap_uses_current_terminal_frame():
-    spec = load_config("configs/assault.toml", "legacy", "smoke")["protocol"]
+@pytest.mark.parametrize('profile', ['legacy', 'modern'])
+def test_real_timeout_bootstrap_uses_current_terminal_frame(profile):
+    from atari_rl.counters import ale_counter
+
+    spec = load_config("configs/assault.toml", profile, "smoke")["protocol"]
     spec = {**spec, "max_ale_frames": 27}
     seed = seeds_for(42)
     finals = []
@@ -51,6 +54,7 @@ def test_real_timeout_bootstrap_uses_current_terminal_frame():
                                       action_seed=seed["train_action"],
                                       observation_seed=seed["train_observation"])
         try:
+            counter = ale_counter(ale)
             env.reset()
             action = np.array([protocol["actions"].index("RIGHT")])
             prior, _, dones, _ = env.step(action)
@@ -58,6 +62,8 @@ def test_real_timeout_bootstrap_uses_current_terminal_frame():
             assert ale.getFrameNumber() == 26
             _, _, dones, infos = env.step(action)
             assert dones[0] and infos[0]["TimeLimit.truncated"]
+            assert counter.read() == ale.getFrameNumber()
+            assert counter.read() > 27  # Includes vector auto-reset work.
             terminal = infos[0]["terminal_observation"]
             assert np.any(terminal[-1] != prior[0, -1])
             finals.append(terminal)
@@ -92,3 +98,5 @@ def test_tensorboard_flushes_after_short_training(monkeypatch, tmp_path):
         run.complete()
     assert any(step == 4 and np.isfinite(values["train/loss"])
                for step, values in writes if "train/loss" in values)
+    assert any('counters/whole_training/real_agent_decisions_per_second' in values for _, values in writes)
+    assert not any('time/fps' in values for _, values in writes)

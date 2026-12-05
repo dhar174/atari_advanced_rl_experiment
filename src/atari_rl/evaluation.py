@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from time import perf_counter_ns
 
 import numpy as np
 from stable_baselines3 import DQN
@@ -15,6 +16,7 @@ from .artifacts import atomic_json, checkpoint_for, module_identity, now, runtim
 from .attention_diagnostics import EvaluationAttention
 from .config import resolve_dqn_image_preprocessing
 from .coordinates import CoordinateEncoding, describe_coordinate_encoding, resolve_model_coordinates
+from .counters import ale_counter, counter_contract, counter_window, evaluation_snapshot
 from .init_profiles import LEGACY_INIT_PROVENANCE, model_init_profile
 from .model_widths import sb3_width_settings, validate_model_widths
 from .protocol import make_env
@@ -330,13 +332,22 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         record["dropout"] = dropout
         seed_process(seeds, "eval")
         model.action_space.seed(seeds["eval_policy_action"])
-        env, effective, _ = make_env(manifest["config"]["protocol"], training=False, env_seed=seeds["eval_env"],
-                                     action_seed=seeds["eval_action"], observation_seed=seeds["eval_observation"])
+        env, effective, ale = make_env(manifest["config"]["protocol"], training=False, env_seed=seeds["eval_env"],
+                                       action_seed=seeds["eval_action"], observation_seed=seeds["eval_observation"])
         try:
             record["protocol"] = effective
+            frames = ale_counter(ale)
+            rollout_start = perf_counter_ns()
             results = collect_episodes(env, model, episodes=episodes, seed=seeds["eval_env"],
                                        deterministic=mode == "deterministic",
                                        **({'observe': attention.observe} if attention is not None else {}))
+            rollout_ns = perf_counter_ns() - rollout_start
+            rollout_frames = frames.read()
+            decisions = sum(row["length"] for row in results)
+            window = counter_window(evaluation_snapshot(0, 0 if rollout_frames is not None else None),
+                                    evaluation_snapshot(decisions, rollout_frames), rollout_ns)
+            record["counters"] = counter_contract({"evaluation": window}, effective,
+                                                 lanes=getattr(env, "num_envs", 1))
         finally:
             env.close()
         if attention is not None:

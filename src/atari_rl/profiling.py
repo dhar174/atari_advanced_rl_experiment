@@ -13,6 +13,7 @@ from stable_baselines3.dqn import dqn
 import torch
 
 from .artifacts import atomic_json, digest
+from .counters import counter_window, dense_snapshot
 from .resources import WINDOWS, ResourceTelemetry
 
 
@@ -84,6 +85,9 @@ class StageProfiler:
         self.counts = dict.fromkeys(COUNTERS, 0)
         self.update_rollouts = 0
         self.phase = None
+        self.counter_frames = None
+        self.counter_lanes = None
+        self._cycle_open = False
         self._stack: list[int] = []
         self.advance("setup")
 
@@ -103,6 +107,7 @@ class StageProfiler:
         self.phase = phase
         self._start = now
         self._initial = self.counts.copy()
+        self._initial_frames = self.counter_frames.read() if self.counter_frames is not None else None
         self._rollouts = 0
         self._samples: dict[str, _Samples] = {}
         self._probe_calls = self._probe_ns = 0
@@ -122,6 +127,7 @@ class StageProfiler:
         else:
             phase = "unmeasured_training"
         self.advance(phase)
+        self._cycle_open = True
         if self.resources is not None:
             self.resources.begin_cycle()
 
@@ -130,6 +136,7 @@ class StageProfiler:
         self.update_rollouts += int(update_bearing)
         if self.resources is not None and self.phase in WINDOWS:
             self._probe(self.resources.capture, self.phase)
+        self._cycle_open = False
 
     def _probe(self, operation, *args):
         with self._span("memory_probe"):
@@ -230,6 +237,20 @@ class StageProfiler:
             stages=stages,
         )
         self.phases[self.phase]["rates"]["sampled_valid_learning_positions_per_second"] = None
+        if self.counter_lanes is not None and self.phase in ("collection_warmup", "profiling_warmup", "steady_state",
+                                                              "unmeasured_training"):
+            def snapshot(raw, frames):
+                return dense_snapshot(decisions=raw["real_agent_decisions"], lanes=self.counter_lanes,
+                                      vector_steps=raw["vector_steps"], frames=frames,
+                                      updates=raw["optimizer_updates"], transitions=raw["sampled_transitions"])
+
+            # The same boundaries and clock are used by the timing and counter receipts.
+            window = counter_window(snapshot(self._initial, self._initial_frames),
+                                    snapshot(self.counts, self.counter_frames.read()), duration,
+                                    status="partial" if self._cycle_open else "completed")
+            self.phases[self.phase]["counter_window"] = window
+            if self.phase == "steady_state":
+                self.phases[self.phase]["rates"].update(window["rates"])
         self.phase = None
 
     def write(self, run, status: str):
@@ -249,6 +270,8 @@ class StageProfiler:
         }
         if self.resources is not None:
             receipt["resources"] = self.resources.report()
+        if "counters" in run.data["training"]:
+            receipt["counters"] = run.data["training"]["counters"]
         atomic_json(path, receipt, replace=False)
         run.phase("training", profile={"path": path.name, "status": status, "sha256": digest(path)})
 

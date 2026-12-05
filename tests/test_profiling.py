@@ -8,6 +8,7 @@ import gymnasium as gym
 import numpy as np
 import pytest
 from stable_baselines3.dqn import dqn
+from stable_baselines3.common.vec_env import DummyVecEnv
 import torch
 
 from atari_rl.artifacts import Run, digest
@@ -270,9 +271,22 @@ def test_reference_profile_is_opt_in_and_linked(tmp_path, monkeypatch, enabled):
         run.phase("evaluation", status="completed")
         run.complete()
     manifest = json.loads((path / "manifest.json").read_text())
+    counters = manifest["training"]["counters"]
+    assert counters["counter_schema_version"] == 1 and counters["environment_count"] == 1
+    whole = counters["windows"]["whole_training"]
+    assert whole["counts"] == dict(real_agent_decisions=8, vector_steps=8, emulator_frames=32,
+                                   optimizer_updates=6, sampled_transitions=12,
+                                   sampled_valid_learning_positions=12, burn_in_positions=0,
+                                   evaluation_decisions=None)
+    assert whole["wall_ns"] > 0
     if enabled:
         receipt = json.loads((path / "profile.json").read_text())
         assert receipt["run_id"] == manifest["run_id"]
+        assert receipt["counters"] == counters
+        steady = counters["windows"]["steady_state"]
+        assert steady["counts"]["emulator_frames"] == 8
+        assert steady["counts"]["optimizer_updates"] == 2
+        assert steady["rates"]["sampled_transitions_per_real_decision"] == 2
         assert receipt["status"] == "completed" and receipt["coverage"] == "complete"
         assert receipt["source"] == manifest["source"]
         resources = receipt["resources"]
@@ -286,6 +300,56 @@ def test_reference_profile_is_opt_in_and_linked(tmp_path, monkeypatch, enabled):
         assert receipt["phases"]["finalization"]["stages"]["checkpoint_io"]["calls"] == 1
     else:
         assert "profile" not in manifest["training"] and not (path / "profile.json").exists()
+        assert "steady_state" not in counters["windows"]
+
+
+@pytest.mark.parametrize('lanes', [1, 16])
+def test_real_sb3_changed_lane_count_changes_reported_ratio(tmp_path, monkeypatch, lanes):
+    config = toy_config()
+    config['budget'].update(learning_starts=0, decisions=lanes * 4)
+    config['dqn'].update(train_freq=4, gradient_steps=1)
+    env = DummyVecEnv([Images for _ in range(lanes)])
+    monkeypatch.setattr('atari_rl.training.make_env', lambda *_a, **_kw: (env, config['protocol'], None))
+    with Run(tmp_path / 'run', {'config': config}) as run:
+        train_reference(run, config, seeds_for(42))
+        counters = run.data['training']['counters']
+        run.phase('evaluation', status='completed')
+        run.complete()
+    whole = counters['windows']['whole_training']
+    assert counters['environment_count'] == lanes
+    assert whole['counts']['real_agent_decisions'] == lanes * 4
+    assert whole['counts']['vector_steps'] == 4
+    assert whole['counts']['emulator_frames'] is None
+    assert whole['counts']['optimizer_updates'] == 1
+    assert whole['rates']['optimizer_updates_per_real_decision'] == 1 / (4 * lanes)
+
+
+@pytest.mark.parametrize('profiled', [False, True])
+def test_failed_update_reports_observed_samples_without_claiming_update(tmp_path, monkeypatch, profiled):
+    config = toy_config()
+    config['budget']['learning_starts'] = 0
+    env = Images()
+    monkeypatch.setattr('atari_rl.training.make_env', lambda *_a, **_kw: (env, config['protocol'], None))
+    model = build_model(env, config)
+    monkeypatch.setattr('atari_rl.training.build_model', lambda *_: model)
+
+    def fail_backward(*_args, **_kwargs):
+        raise RuntimeError('test backward failed after sampling')
+
+    monkeypatch.setattr(torch.Tensor, 'backward', fail_backward)
+    path = tmp_path / 'failed-run'
+    with pytest.raises(RuntimeError, match='test backward failed after sampling'):
+        with Run(path, {'config': config}) as run:
+            train_reference(run, config, seeds_for(42), profile=ProfileOptions(warmup_rollouts=0) if profiled else None)
+    manifest = json.loads((path / 'manifest.json').read_text())
+    counters = manifest['training']['counters']['windows']
+    whole = counters['whole_training']
+    assert whole['status'] == 'partial'
+    assert whole['counts']['real_agent_decisions'] == 2
+    assert whole['counts']['optimizer_updates'] == 0
+    assert whole['counts']['sampled_transitions'] == (2 if profiled else None)
+    if profiled:
+        assert counters['steady_state']['status'] == 'partial'
 
 
 def test_failed_setup_writes_partial_profile_without_masking_error(tmp_path, monkeypatch):

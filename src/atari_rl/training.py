@@ -6,15 +6,18 @@ import os
 from pathlib import Path
 import random
 import tempfile
+from time import perf_counter_ns
 
 from gymnasium.spaces import Box
 import numpy as np
 from stable_baselines3 import DQN
+from stable_baselines3.common.buffers import ReplayBuffer
 from stable_baselines3.common.logger import Logger, configure
 import torch
 
 from .artifacts import digest
 from .config import resolve_dqn_image_preprocessing
+from .counters import ale_counter, counter_contract, counter_window, dense_snapshot, observe_optimizer
 from .dropout import resolve_model_dropout
 from .model_widths import sb3_width_settings
 from .preprocessing import ATARI_CHW
@@ -81,11 +84,21 @@ class LossLogger(Logger):
     last_loss: float | None = None
 
     def record(self, key, value, exclude=None):
+        if key == "time/fps":
+            return
         if key == "train/loss":
             self.last_loss = float(value)
             if not math.isfinite(self.last_loss):
                 raise FloatingPointError("nonfinite SB3 DQN loss")
         super().record(key, value, exclude)
+
+    def counter_rates(self, counters):
+        for phase, window in counters["windows"].items():
+            if phase not in ("whole_training", "steady_state"):
+                continue
+            for key, value in window["rates"].items():
+                if value is not None:
+                    self.record(f"counters/{phase}/{key}", value)
 
 
 def save_checkpoint(model: DQN, target: Path) -> dict:
@@ -134,8 +147,43 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
     seed_process(seeds, "train")
     env, effective, ale = make_env(config["protocol"], training=True, env_seed=seeds["train_env"],
                                    action_seed=seeds["train_action"], observation_seed=seeds["train_observation"])
-    before = ale.getFrameNumber()
+    frames = ale_counter(ale)
     model = logger = None
+    tally = None
+    walls = (None, None)
+    learned = False
+    counters = None
+    original = None
+
+    def report():
+        after_frames = frames.read()
+        lanes = model.n_envs if model is not None else getattr(env, "num_envs", 1)
+        decisions = model.num_timesteps if model is not None else 0
+        updates = tally.completed if tally is not None else 0
+        sampled = sample_source = None
+        if profiler is not None:
+            sampled = profiler.counts["sampled_transitions"]
+            sample_source = "observed_replay_batch_rows"
+        elif learned and type(model.replay_buffer) is ReplayBuffer:
+            sampled = updates * model.batch_size
+            sample_source = "derived_completed_updates_times_pinned_fixed_batch"
+        start = dense_snapshot(decisions=0, lanes=lanes, frames=0 if after_frames is not None else None,
+                               updates=0, transitions=0 if sampled is not None else None)
+        end = dense_snapshot(decisions=decisions, lanes=lanes, frames=after_frames,
+                             updates=updates, transitions=sampled)
+        first, last = walls
+        windows = {"whole_training": counter_window(start, end, None if last is None else last - first,
+                                                     status="completed" if learned else "partial")}
+        if profiler is not None:
+            for phase, values in profiler.phases.items():
+                if "counter_window" in values:
+                    windows[phase] = values["counter_window"]
+        return counter_contract(windows, effective, lanes=lanes,
+                                batch_size=model.batch_size if model is not None else None,
+                                train_freq=model.train_freq.frequency if model is not None else None,
+                                gradient_steps=model.gradient_steps if model is not None else None,
+                                sample_source=sample_source, optimizer_source="optimizer_step_post_hook")
+
     try:
         run.phase("training", protocol=effective)
         if profiler is not None:
@@ -155,33 +203,61 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
         else:
             logger = LossLogger(None, [])
         model.set_logger(logger)
-        if profiler is None:
-            model.learn(total_timesteps=requested)
-        else:
-            with instrument_dqn(model, profiler):
+        if profiler is not None:
+            profiler.counter_frames = frames
+            profiler.counter_lanes = model.n_envs
+        with observe_optimizer(model.policy.optimizer) as tally, (
+            instrument_dqn(model, profiler) if profiler is not None else nullcontext()
+        ):
+            start_ns = perf_counter_ns()
+            try:
                 model.learn(total_timesteps=requested)
+                learned = True
+            finally:
+                walls = start_ns, perf_counter_ns()
+        if profiler is not None:
             profiler.advance("finalization")
             profiler.capture_storage(model, "final")
         if model.num_timesteps != requested or model._n_updates <= 0:
             raise RuntimeError("training did not reach the requested horizon with an optimizer update")
+        if tally.completed != model._n_updates:
+            raise RuntimeError("completed optimizer steps disagree with SB3's learner update count")
+        if profiler is not None and (profiler.counts["optimizer_updates"] != tally.completed
+                                     or profiler.counts["real_agent_decisions"] != model.num_timesteps):
+            raise RuntimeError("profile counters disagree with completed training operations")
         if any(not p.isfinite().all().item() for net in (model.q_net, model.q_net_target) for p in net.parameters()):
             raise FloatingPointError("nonfinite checkpoint parameters")
+        counters = report()
         if tensorboard:
             # SB3 ordinarily dumps on episode boundaries, which short runs may never reach.
             with profiler.stage("logging") if profiler else nullcontext():
+                logger.counter_rates(counters)
                 logger.dump(step=model.num_timesteps)
         with profiler.stage("checkpoint_io") if profiler else nullcontext():
             checkpoint = save_checkpoint(model, run.path / "checkpoint.zip")
+    except BaseException as error:
+        original = error
+        raise
     finally:
         try:
-            frames = ale.getFrameNumber() - before
-            decisions = model.num_timesteps if model is not None else 0
-            updates = model._n_updates if model is not None else 0
+            if profiler is not None and not learned:
+                profiler.finish()
+            if counters is None:
+                counters = report()
+            whole = counters["windows"]["whole_training"]
+            counts, rates = whole["counts"], whole["rates"]
             loss = logger.last_loss if logger is not None else None
-            run.phase("training", decisions=decisions, vector_steps=decisions, optimizer_updates=updates,
-                      ale_frames=frames, ale_frames_include_reset_work=True,
+            run.phase("training", counters=counters, decisions=counts["real_agent_decisions"],
+                      vector_steps=counts["vector_steps"], optimizer_updates=counts["optimizer_updates"],
+                      ale_frames=counts["emulator_frames"], ale_frames_include_reset_work=True,
                       last_loss=loss if loss is not None and math.isfinite(loss) else None,
-                      **update_statistics(decisions, updates, config["dqn"]["batch_size"]))
+                      optimizer_updates_per_decision=rates["optimizer_updates_per_real_decision"],
+                      replay_samples_drawn=counts["sampled_transitions"],
+                      replay_samples_per_decision=rates["sampled_transitions_per_real_decision"])
+        except BaseException as counter_error:
+            if original is None:
+                raise
+            original.add_note(f"could not finalize training counters: {counter_error}")
         finally:
             try:
                 if logger is not None:
