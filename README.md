@@ -34,6 +34,41 @@ Both use the same pinned Assault ROM. The legacy registration uses no sticky act
 
 Training keeps SB3's reward clipping and life-loss termination. Evaluation measures unclipped extrinsic return without ending episodes at life loss, and records whether the episode ended at game over or the protocol time limit. Both phases pool only frames from the current action repeat. This prevents DQN from bootstrapping on stale observations if ALE hits the time limit before a repeat finishes.
 
+### Profile the pinned training run
+
+Use a new output directory and opt in explicitly:
+
+```sh
+uv run --frozen python -m atari_rl run --config configs/assault.toml --protocol legacy --budget smoke --seed 42 --profile --output runs/stage-profile-legacy
+```
+
+`--profile-warmup-rollouts` defaults to two update-bearing rollout cycles.
+`--profile-rollouts` defaults to six measured cycles. A cycle includes SB3
+collection and its subsequent learner work. Short runs record actual coverage.
+The profiler separates setup, pre-learning collection, profiling warm-up,
+steady state, unmeasured training after the window, and finalization. Profiling
+does not extend the budget. Independent evaluation is outside the profile.
+
+`profile.json` is linked by digest from `training.profile` in the manifest.
+Each phase has start/end counters and a wall interval. Steady-state decision,
+vector step, optimizer update, and sampled transition rates use that same
+interval. Stage call counts are counts of instrumented operations, not
+necessarily decisions. Random actions can skip network inference, and a DQN
+target sync calls Polyak update for both parameters and running statistics.
+Target forward passes are counted separately. Replay-to-Torch conversion is
+CPU work in the pinned runner, not host-to-device transport. Recurrent and
+quantile stages are not applicable to the feedforward reference.
+
+Latency percentiles are nearest-rank over observed calls. Inclusive time
+includes nested stages like replay tensor conversion. Sum exclusive totals
+to avoid double counting. Unattributed time includes work outside timed
+calls, such as loop orchestration, target arithmetic, and timer overhead.
+Installation and teardown of the timing wrappers are outside the measured
+steady-state window. Environment steps include the wrapper stack and any
+autoreset work. The report is a measured CPU diagnostic, not a throughput
+comparison or an operator trace. Use longer, repeatable windows before
+making optimization decisions. Profiling is off by default.
+
 ### Atari image normalization
 
 Environment observations and replay images are CHW `uint8` pixels in `[0, 255]`. The visual encoder receives `float32` pixels in `[0, 1]`, with no change to channel, batch, or time layout.

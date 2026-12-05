@@ -1,0 +1,307 @@
+"""Bounded, opt-in wall-clock profiling for the pinned synchronous SB3 runner."""
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field
+from functools import wraps
+from math import ceil
+from threading import Lock
+from time import perf_counter_ns
+from unittest.mock import patch
+
+from stable_baselines3.common import policies
+from stable_baselines3.dqn import dqn
+import torch
+
+from .artifacts import atomic_json, digest
+
+
+STAGES = (
+    "environment_step", "actor_preprocess", "actor_encoder", "actor_memory", "actor_value_head",
+    "replay_sample", "replay_to_tensor", "host_to_device", "learner_update",
+    "learner_encoder_online", "learner_encoder_target", "learner_recurrence_online",
+    "learner_recurrence_target", "learner_value_head_online", "learner_value_head_target",
+    "quantile_target_build", "quantile_loss", "td_loss", "backward", "optimizer_step",
+    "target_update", "logging", "checkpoint_io",
+)
+INACTIVE = frozenset({
+    "actor_memory", "learner_recurrence_online", "learner_recurrence_target",
+    "quantile_target_build", "quantile_loss",
+})
+SAMPLED_PHASES = frozenset({"profiling_warmup", "steady_state", "finalization"})
+COUNTERS = ("real_agent_decisions", "vector_steps", "optimizer_updates", "sampled_transitions")
+_SB3_INSTRUMENTATION = Lock()
+
+
+@dataclass(frozen=True)
+class ProfileOptions:
+    warmup_rollouts: int = 2
+    rollouts: int = 6
+
+    def __post_init__(self):
+        if type(self.warmup_rollouts) is not int or self.warmup_rollouts < 0:
+            raise ValueError("profile warm-up rollouts must be a nonnegative integer")
+        if type(self.rollouts) is not int or self.rollouts < 1:
+            raise ValueError("profile rollouts must be a positive integer")
+
+
+def stage_timer(device, *, clock=perf_counter_ns, synchronize=torch.cuda.synchronize):
+    """Use a synchronized wall clock for device spans, not enqueue latency."""
+    device = torch.device(device)
+    if device.type == "cuda":
+        def tick():
+            synchronize(device)
+            return clock()
+        return tick
+    return clock
+
+
+@dataclass
+class _Samples:
+    durations: list[int] = field(default_factory=list)
+    exclusive: int = 0
+
+    def summary(self):
+        ordered = sorted(self.durations)
+        n, total = len(ordered), sum(ordered)
+        return dict(status="measured", calls=n, total_ns=total, exclusive_ns=self.exclusive,
+                    mean_ns=total / n, p50_ns=ordered[ceil(0.50 * n) - 1],
+                    p95_ns=ordered[ceil(0.95 * n) - 1])
+
+
+class StageProfiler:
+    """Collect nested spans in bounded windows, separately from counters."""
+
+    def __init__(self, options: ProfileOptions, *, clock=perf_counter_ns):
+        self.options = options
+        self.clock = self.device_clock = clock
+        self.device = "cpu"
+        self.phases = {}
+        self.counts = dict.fromkeys(COUNTERS, 0)
+        self.update_rollouts = 0
+        self.phase = None
+        self._stack: list[int] = []
+        self.advance("setup")
+
+    @property
+    def measuring(self):
+        return self.phase in SAMPLED_PHASES
+
+    def advance(self, phase: str):
+        if phase == self.phase:
+            return
+        now = self.clock()
+        self.finish(now)
+        self.phase = phase
+        self._start = now
+        self._initial = self.counts.copy()
+        self._rollouts = 0
+        self._samples: dict[str, _Samples] = {}
+
+    def begin_rollout(self, update_bearing: bool):
+        # Boundaries precede collection. The prior cycle's learner work has
+        # already returned, including on the final cycle of a window.
+        index = self.update_rollouts
+        if not update_bearing:
+            phase = "collection_warmup"
+        elif index < self.options.warmup_rollouts:
+            phase = "profiling_warmup"
+        elif index < self.options.warmup_rollouts + self.options.rollouts:
+            phase = "steady_state"
+        else:
+            phase = "unmeasured_training"
+        self.advance(phase)
+
+    def end_rollout(self, update_bearing: bool):
+        self._rollouts += 1
+        self.update_rollouts += int(update_bearing)
+
+    @contextmanager
+    def stage(self, name: str, *, device_work: bool = False):
+        if not self.measuring:
+            yield
+            return
+        timer = self.device_clock if device_work else self.clock
+        start = timer()
+        self._stack.append(0)
+        failure = None
+        try:
+            yield
+        except BaseException as operation_error:
+            failure = operation_error
+            raise
+        finally:
+            children = self._stack.pop()
+            try:
+                elapsed = timer() - start
+            except BaseException as timer_error:
+                if failure is None:
+                    raise
+                failure.add_note(f"could not close profiling span {name}: {timer_error}")
+            else:
+                if self._stack:
+                    self._stack[-1] += elapsed
+                entry = self._samples.setdefault(name, _Samples())
+                entry.durations.append(elapsed)
+                entry.exclusive += elapsed - children
+
+    def finish(self, now=None):
+        if self.phase is None:
+            return
+        if self._stack:
+            raise RuntimeError("cannot close a profiling window with active spans")
+        duration = (self.clock() if now is None else now) - self._start
+        counts = {key: self.counts[key] - self._initial[key] for key in COUNTERS}
+        stages = {}
+        for name in STAGES:
+            if name in self._samples:
+                stages[name] = self._samples[name].summary()
+            else:
+                if name in INACTIVE or (name == "host_to_device" and self.device == "cpu"):
+                    status = "not_applicable"
+                else:
+                    status = "not_called" if self.measuring else "not_measured"
+                stages[name] = dict(status=status, calls=0, total_ns=0, exclusive_ns=0, mean_ns=None,
+                                    p50_ns=None, p95_ns=None)
+        self.phases[self.phase] = dict(
+            wall_ns=duration, rollouts=self._rollouts, start_counts=self._initial,
+            end_counts=self.counts.copy(), counts=counts,
+            rates={f"{key}_per_second": count * 1e9 / duration if duration and self.phase == "steady_state"
+                   else None for key, count in counts.items()},
+            unattributed_ns=duration - sum(stage["exclusive_ns"] for stage in stages.values()),
+            stages=stages,
+        )
+        self.phases[self.phase]["rates"]["sampled_valid_learning_positions_per_second"] = None
+        self.phase = None
+
+    def write(self, run, status: str):
+        self.finish()
+        measured = self.phases.get("steady_state", {}).get("rollouts", 0)
+        path = run.path / "profile.json"
+        atomic_json(path, {
+            "schema_version": 1, "run_id": run.data["run_id"], "source": run.data.get("source"),
+            "runtime": run.data.get("runtime"), "config": run.data["config"], "status": status,
+            "device": self.device, "requested": asdict(self.options), "measured_rollouts": measured,
+            "coverage": ("complete" if measured == self.options.rollouts
+                         else "shortened" if measured else "empty"),
+            "timing": {"clock": "perf_counter_ns", "percentiles": "nearest_rank",
+                       "device_sync": self.device == "cuda", "evaluation_included": False},
+            "phases": self.phases,
+        }, replace=False)
+        run.phase("training", profile={"path": path.name, "status": status, "sha256": digest(path)})
+
+
+@contextmanager
+def instrument_dqn(model: dqn.DQN, profile: StageProfiler):
+    """Wrap pinned call sites without copying SB3's train or collect loops."""
+    if not _SB3_INSTRUMENTATION.acquire(blocking=False):
+        raise RuntimeError("only one SB3 training profiler can be installed per process")
+    try:
+        with ExitStack() as patches:
+            complete_cycle = _install(model, profile, patches)
+            yield
+            complete_cycle()
+            profile.finish()
+    finally:
+        _SB3_INSTRUMENTATION.release()
+
+
+def _install(model, profile, patches):
+    role = ContextVar("sb3_profiling_role", default=None)
+    profile.device = torch.device(model.device).type
+    profile.device_clock = stage_timer(model.device, clock=profile.clock)
+    pending = None
+
+    def bind(obj, name, wrapper):
+        original = getattr(obj, name)
+
+        @wraps(original)
+        def wrapped(*args, **kwargs):
+            return wrapper(original, args, kwargs)
+
+        patches.enter_context(patch.object(obj, name, wrapped))
+
+    def timed(obj, name, stage, *, device=False, only_role=None, after=None):
+        def call(fn, args, kwargs):
+            if only_role is not None and role.get() != only_role:
+                return fn(*args, **kwargs)
+            stage_name = stage() if callable(stage) else stage
+            if profile.measuring and stage_name is not None:
+                with profile.stage(stage_name, device_work=device):
+                    result = fn(*args, **kwargs)
+            else:
+                result = fn(*args, **kwargs)
+            if after is not None:
+                after(result)
+            return result
+        bind(obj, name, call)
+
+    def in_role(name, *, stage=None):
+        def call(fn, args, kwargs):
+            token = role.set(name)
+            try:
+                if stage is None or not profile.measuring:
+                    return fn(*args, **kwargs)
+                with profile.stage(stage):
+                    return fn(*args, **kwargs)
+            finally:
+                role.reset(token)
+        return call
+
+    def setup(fn, args, kwargs):
+        result = fn(*args, **kwargs)
+        timed(model.logger, "record", "logging")
+        timed(model.logger, "dump", "logging")
+        return result
+
+    def complete_cycle():
+        nonlocal pending
+        if pending is not None:
+            profile.end_rollout(pending)
+            pending = None
+
+    def rollout(fn, args, kwargs):
+        nonlocal pending
+        complete_cycle()
+        # Reference SB3 uses step-frequency rollouts without early-stop callbacks.
+        env, frequency = args[0], kwargs["train_freq"]
+        update = (model.gradient_steps != 0
+                  and model.num_timesteps + frequency.frequency * env.num_envs > model.learning_starts)
+        profile.begin_rollout(update)
+        result = fn(*args, **kwargs)
+        if result.continue_training:
+            pending = update
+        return result
+
+    def increment(key, n=1):
+        profile.counts[key] += n
+
+    def step_done(_):
+        increment("vector_steps")
+        increment("real_agent_decisions", model.env.num_envs)
+
+    bind(model, "_setup_learn", setup)
+    bind(model, "collect_rollouts", rollout)
+    bind(model, "_sample_action", in_role("actor"))
+    bind(model, "_on_step", in_role("on_step"))
+    bind(model, "train", in_role("learner", stage="learner_update"))
+    timed(model.env, "step", "environment_step", after=step_done)
+    timed(model.policy, "obs_to_tensor", "actor_preprocess", device=True, only_role="actor")
+    timed(model.replay_buffer, "sample", "replay_sample",
+          after=lambda batch: increment("sampled_transitions", int(batch.actions.shape[0])))
+    transfer = "host_to_device" if profile.device == "cuda" else "replay_to_tensor"
+    timed(model.replay_buffer, "to_torch", transfer, device=True)
+    timed(model.policy.optimizer, "step", "optimizer_step", device=True,
+          after=lambda _: increment("optimizer_updates"))
+    for component, stage in (("features_extractor", "encoder"), ("q_net", "value_head")):
+        timed(getattr(model.q_net, component), "forward",
+              lambda s=stage: f"actor_{s}" if role.get() == "actor"
+              else f"learner_{s}_online" if role.get() == "learner" else None, device=True)
+        timed(getattr(model.q_net_target, component), "forward", f"learner_{stage}_target",
+              device=True, only_role="learner")
+    # These functions are called directly by pinned SB3, bypassing instance
+    # dispatch. Context guards delegate unrelated calls without timing them.
+    timed(policies, "preprocess_obs", "actor_preprocess", device=True, only_role="actor")
+    timed(dqn.F, "smooth_l1_loss", "td_loss", device=True, only_role="learner")
+    timed(torch.Tensor, "backward", "backward", device=True, only_role="learner")
+    timed(dqn, "polyak_update", "target_update", device=True, only_role="on_step")
+    return complete_cycle

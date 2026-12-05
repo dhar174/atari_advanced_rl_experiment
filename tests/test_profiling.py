@@ -1,0 +1,284 @@
+from copy import deepcopy
+import json
+from pathlib import Path
+import random
+import sys
+
+import gymnasium as gym
+import numpy as np
+import pytest
+from stable_baselines3.dqn import dqn
+import torch
+
+from atari_rl.artifacts import Run, digest
+from atari_rl.__main__ import main
+from atari_rl.config import load_config, seeds_for
+from atari_rl.profiling import ProfileOptions, StageProfiler, instrument_dqn, stage_timer
+from atari_rl.training import LossLogger, build_model, seed_process, train_reference
+
+
+CONFIG = Path(__file__).resolve().parents[1] / "configs/assault.toml"
+
+
+class Clock:
+    def __init__(self):
+        self.time = 0
+
+    def __call__(self):
+        return self.time
+
+    def advance(self, ns):
+        self.time += ns
+
+
+def test_stage_totals_percentiles_and_unattributed_wall_time():
+    clock = Clock()
+    profile = StageProfiler(ProfileOptions(), clock=clock)
+    profile.advance("steady_state")
+    for ns in (10, 20, 30, 40):
+        with profile.stage("replay_sample"):
+            clock.advance(ns)
+            with profile.stage("replay_to_tensor"):
+                clock.advance(3)
+        clock.advance(2)
+    profile.finish()
+    phase = profile.phases["steady_state"]
+    assert phase["wall_ns"] == 120 and phase["unattributed_ns"] == 8
+    stages = phase["stages"]
+    assert stages["replay_sample"] == dict(
+        status="measured", calls=4, total_ns=112, exclusive_ns=100, mean_ns=28,
+        p50_ns=23, p95_ns=43,
+    )
+    assert stages["replay_to_tensor"]["exclusive_ns"] == 12
+    assert stages["host_to_device"]["status"] == "not_applicable"
+    assert stages["target_update"]["status"] == "not_called"
+
+
+def test_closing_device_timer_does_not_mask_workload_error():
+    profile = StageProfiler(ProfileOptions())
+    profile.advance("steady_state")
+    calls = 0
+
+    def gpu_timer():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("closing device sync failed")
+        return profile.clock()
+
+    profile.device_clock = gpu_timer
+    with pytest.raises(ValueError, match="original workload error") as caught:
+        with profile.stage("backward", device_work=True):
+            raise ValueError("original workload error")
+    assert any("closing device sync failed" in note for note in caught.value.__notes__)
+    profile.finish()
+    assert profile.phases["steady_state"]["stages"]["backward"]["status"] == "not_called"
+
+
+def test_stage_timer_synchronizes_before_clock_read_on_cuda():
+    events = []
+    clock = iter((10, 25))
+    timer = stage_timer("cuda:1", clock=lambda: (events.append("clock"), next(clock))[1],
+                        synchronize=lambda device: events.append(str(device)))
+    begin = timer()
+    events.append("work")
+    assert timer() - begin == 15
+    assert events == ["cuda:1", "clock", "work", "cuda:1", "clock"]
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--profile-rollouts", "3"], "require --profile"),
+    (["--profile", "--profile-rollouts", "0"], "positive integer"),
+    (["--profile", "--profile-warmup-rollouts", "-1"], "nonnegative integer"),
+])
+def test_cli_rejects_invalid_profile_window(monkeypatch, capsys, args, message):
+    monkeypatch.setattr(sys, "argv", [
+        "atari_rl", "run", "--config", str(CONFIG), "--protocol", "legacy",
+        "--budget", "smoke", "--output", "unused-output", *args,
+    ])
+    with pytest.raises(SystemExit) as exit_code:
+        main()
+    assert exit_code.value.code == 2 and message in capsys.readouterr().err
+
+
+class Images(gym.Env):
+    observation_space = gym.spaces.Box(0, 255, (4, 84, 84), np.uint8)
+    action_space = gym.spaces.Discrete(3)
+
+    def __init__(self):
+        self.actions = []
+        self.steps = 0
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        return np.full(self.observation_space.shape, self.steps % 256, np.uint8), {}
+
+    def step(self, action):
+        self.actions.append(action)
+        self.steps += 1
+        return np.full(self.observation_space.shape, self.steps % 256, np.uint8), 1., True, False, {}
+
+
+def toy_config():
+    config = load_config(CONFIG, "legacy", "smoke")
+    config["model"].update(d_model=12, features_dim=9, ff_dim=17, num_heads=4)
+    config["budget"].update(buffer_size=16, learning_starts=2, decisions=8)
+    config["dqn"].update(batch_size=2, train_freq=2, gradient_steps=2, target_update_interval=2,
+                         exploration_initial_eps=0., exploration_final_eps=0.)
+    return config
+
+
+def run_toy(profile=None):
+    config = toy_config()
+    seed_process(seeds_for(42), "train")
+    env = Images()
+    env.action_space.seed(43)
+    env.observation_space.seed(44)
+    model = build_model(env, config)
+    model.get_env().seed(45)
+    model.set_logger(LossLogger(None, []))
+    sampled = []
+    sample = model.replay_buffer.sample
+
+    def observe_sample(*a, **kw):
+        result = sample(*a, **kw)
+        sampled.append(result.observations.clone())
+        return result
+
+    model.replay_buffer.sample = observe_sample
+    try:
+        if profile is None:
+            model.learn(total_timesteps=8)
+        else:
+            with instrument_dqn(model, profile):
+                model.learn(total_timesteps=8)
+            profile.finish()
+        return (
+            list(env.actions), model.replay_buffer.observations.copy(), sampled,
+            deepcopy(model.policy.state_dict()), deepcopy(model.policy.optimizer.state_dict()),
+            model.logger.last_loss, torch.random.get_rng_state(), random.getstate(), np.random.get_state(),
+        )
+    finally:
+        model.get_env().close()
+
+
+def assert_exact(left, right):
+    if isinstance(left, torch.Tensor):
+        assert torch.equal(left, right)
+    elif isinstance(left, np.ndarray):
+        assert np.array_equal(left, right)
+    elif isinstance(left, dict):
+        assert left.keys() == right.keys()
+        for key in left:
+            assert_exact(left[key], right[key])
+    elif isinstance(left, (tuple, list)):
+        for a, b in zip(left, right, strict=True):
+            assert_exact(a, b)
+    else:
+        assert left == right
+
+
+def test_instrumented_sb3_matches_stock_and_captures_last_two_updates():
+    profile = StageProfiler(ProfileOptions(warmup_rollouts=1, rollouts=7))
+    assert_exact(run_toy(), run_toy(profile))
+    phases = profile.phases
+    assert phases["collection_warmup"]["counts"]["real_agent_decisions"] == 2
+    assert phases["profiling_warmup"]["counts"]["optimizer_updates"] == 2
+    steady = phases["steady_state"]
+    assert steady["counts"] == dict(real_agent_decisions=4, vector_steps=4, optimizer_updates=4,
+                                    sampled_transitions=8)
+    assert steady["rollouts"] == 2
+    assert steady["stages"]["actor_encoder"]["calls"] == 4
+    assert steady["stages"]["learner_encoder_target"]["calls"] == 4
+    assert steady["stages"]["replay_to_tensor"]["calls"] == 20
+    assert steady["stages"]["target_update"]["calls"] == 4  # Two Polyak calls per due sync.
+    assert steady["stages"]["td_loss"]["calls"] == 4
+    assert steady["stages"]["backward"]["calls"] == 4
+    assert steady["stages"]["optimizer_step"]["calls"] == 4
+    assert steady["stages"]["logging"]["calls"] > 0
+
+
+def test_instrumentation_restores_even_if_training_raises():
+    model = build_model(Images(), toy_config())
+    original_step = model.env.step
+    original_backward = torch.Tensor.backward
+    original_polyak = dqn.polyak_update
+    try:
+        with pytest.raises(RuntimeError, match="intentional"):
+            with instrument_dqn(model, StageProfiler(ProfileOptions())):
+                assert model.env.step != original_step
+                raise RuntimeError("intentional")
+        assert model.env.step == original_step
+        assert torch.Tensor.backward is original_backward
+        assert dqn.polyak_update is original_polyak
+        assert "collect_rollouts" not in model.__dict__
+    finally:
+        model.env.close()
+
+
+def test_partial_learner_cycle_does_not_count_as_full_window():
+    model = build_model(Images(), toy_config())
+    model.set_logger(LossLogger(None, []))
+    model.learning_starts = 0
+    profile = StageProfiler(ProfileOptions(warmup_rollouts=0, rollouts=1))
+
+    def fails(**_):
+        raise RuntimeError("incomplete learner")
+
+    model.train = fails
+    try:
+        with pytest.raises(RuntimeError, match="incomplete learner"):
+            with instrument_dqn(model, profile):
+                model.learn(total_timesteps=2)
+        profile.finish()
+        assert profile.phases["steady_state"]["rollouts"] == 0
+        assert profile.phases["steady_state"]["counts"]["real_agent_decisions"] == 2
+    finally:
+        model.env.close()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_reference_profile_is_opt_in_and_linked(tmp_path, monkeypatch, enabled):
+    config = toy_config()
+    env = Images()
+    monkeypatch.setattr("atari_rl.training.make_env", lambda *_a, **_kw: (
+        env, config["protocol"], type("ALE", (), {"getFrameNumber": lambda _: env.steps * 4})(),
+    ))
+    if not enabled:
+        def unexpected(*_a, **_kw):
+            pytest.fail("the unprofiled runner installed profiler wrappers")
+        monkeypatch.setattr("atari_rl.training.instrument_dqn", unexpected)
+    path = tmp_path / "run"
+    with Run(path, {"config": config, "source": {"git_sha": "test"}, "runtime": {"device": "cpu"}}) as run:
+        train_reference(run, config, seeds_for(42),
+                        profile=ProfileOptions(warmup_rollouts=1, rollouts=1) if enabled else None)
+        run.phase("evaluation", status="completed")
+        run.complete()
+    manifest = json.loads((path / "manifest.json").read_text())
+    if enabled:
+        receipt = json.loads((path / "profile.json").read_text())
+        assert receipt["run_id"] == manifest["run_id"]
+        assert receipt["status"] == "completed" and receipt["coverage"] == "complete"
+        assert receipt["source"] == manifest["source"]
+        assert manifest["training"]["profile"] == dict(path="profile.json", status="completed",
+                                                        sha256=digest(path / "profile.json"))
+        assert receipt["phases"]["finalization"]["stages"]["checkpoint_io"]["calls"] == 1
+    else:
+        assert "profile" not in manifest["training"] and not (path / "profile.json").exists()
+
+
+def test_failed_setup_writes_partial_profile_without_masking_error(tmp_path, monkeypatch):
+    config = toy_config()
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("original setup failure")
+
+    monkeypatch.setattr("atari_rl.training.make_env", fail)
+    path = tmp_path / "failure"
+    with pytest.raises(RuntimeError, match="original setup failure"):
+        with Run(path, {"config": config}) as run:
+            train_reference(run, config, seeds_for(42), profile=ProfileOptions())
+    manifest = json.loads((path / "manifest.json").read_text())
+    receipt = json.loads((path / "profile.json").read_text())
+    assert manifest["status"] == manifest["training"]["profile"]["status"] == receipt["status"] == "failed"
+    assert receipt["coverage"] == "empty" and receipt["phases"]["setup"]["wall_ns"] >= 0

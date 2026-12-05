@@ -10,6 +10,7 @@ import torch
 from .artifacts import Run, digest, runtime_identity, source_identity
 from .config import load_config, seeds_for
 from .evaluation import evaluate_checkpoint
+from .profiling import ProfileOptions
 from .training import train_reference
 
 
@@ -24,7 +25,8 @@ def run_command(args):
         "extractor": "atari_rl.vision.SB3AtariCNN_Final", "tensorboard": args.tensorboard,
     }
     with Run(args.output.resolve(), initial) as run:
-        train_reference(run, config, initial["seeds"], tensorboard=args.tensorboard)
+        train_reference(run, config, initial["seeds"], tensorboard=args.tensorboard,
+                        profile=args.profile_options)
         output = run.path / "evaluation.json"
         run.phase("evaluation", status="running", path=output.name)
         subprocess.run([sys.executable, "-m", "atari_rl", "evaluate", "--run-dir", str(run.path),
@@ -47,12 +49,25 @@ def main():
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--tensorboard", action="store_true", help="requires the diagnostics extra")
+    run.add_argument("--profile", action="store_true", help="write bounded wall-clock profile.json")
+    run.add_argument("--profile-warmup-rollouts", type=int, help="update-bearing warm-up cycles (default 2)")
+    run.add_argument("--profile-rollouts", type=int, help="maximum measured rollout/update cycles (default 6)")
     evaluate = commands.add_parser("evaluate", help="evaluate a checkpoint from a completed training phase")
     evaluate.add_argument("--run-dir", type=Path, required=True)
     evaluate.add_argument("--output", type=Path, required=True)
     evaluate.add_argument("--episodes", type=int, default=1)
     evaluate.add_argument("--action-mode", choices=("deterministic", "stochastic"), default="deterministic")
     args = parser.parse_args()
+    if args.command == "run":
+        overrides = {field: value for field, value in (
+            ("warmup_rollouts", args.profile_warmup_rollouts), ("rollouts", args.profile_rollouts),
+        ) if value is not None}
+        if overrides and not args.profile:
+            run.error("--profile-warmup-rollouts and --profile-rollouts require --profile")
+        try:
+            args.profile_options = ProfileOptions(**overrides) if args.profile else None
+        except ValueError as error:
+            run.error(str(error))
     try:
         if args.command == "run":
             run_command(args)
