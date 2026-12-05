@@ -704,48 +704,60 @@ class AtariCNN_Final(nn.Module):
             "parameters": {name: tensor_statistics(parameters[name]) for name in representative},
         }
 
+    def _resolve_recurrent_state(self, hidden, sequence):
+        batch = sequence.shape[0]
+        lstm = isinstance(self.rnn, nn.LSTM)
+        if hidden is None:
+            def expand(template):
+                # Keep this differentiable for learnable initial state.
+                template = template.to(device=sequence.device, dtype=sequence.dtype)
+                return template.expand(-1, batch, -1).contiguous()
+
+            h = expand(self.h0)
+            return (h, expand(self.c0)) if lstm else h
+
+        shape = (self.rnn.num_layers, batch, self.rnn.hidden_size)
+
+        def validate(state, name):
+            if not isinstance(state, torch.Tensor):
+                raise ValueError(f"{name} state must be a tensor, got {type(state).__name__}")
+            if state.shape != shape:
+                raise ValueError(f"{name} state shape must be {shape}, got {tuple(state.shape)}")
+            if state.device != sequence.device:
+                raise ValueError(f"{name} state device must be {sequence.device}, got {state.device}")
+            if state.dtype != sequence.dtype:
+                raise ValueError(f"{name} state dtype must be {sequence.dtype}, got {state.dtype}")
+            # Preserve the caller-owned state boundary across forward calls.
+            return state.detach()
+
+        if lstm:
+            if not isinstance(hidden, tuple) or len(hidden) != 2:
+                raise ValueError("LSTM state must be a two-tensor tuple (h, c)")
+            h, c = hidden
+            return validate(h, "LSTM h"), validate(c, "LSTM c")
+        return validate(hidden, "GRU hidden")
+
     def forward(self, x, hidden=None):
-        """
-        Args:
-            x:
-                - If use_rnn=True: (B, T, C, H, W)
-                - Else: (B, C, H, W)
-            hidden:
-                - If use_rnn=True and rnn_type='LSTM': Tuple (h, c)
-                - If use_rnn=True and rnn_type='GRU': h
-                - Else: None
-        Returns:
-            - If use_rnn=True: (out, hidden)
-            - Else: (B, 512)
-        """
-        if self.use_rnn and x.dim() == 4:
-            # Add sequence dimension: (B, C, H, W) → (B, 1, C, H, W)
-            x = x.unsqueeze(1)
+        """Encode frame stacks, optionally returning caller-owned recurrent state.
 
-        # If using RNN, handle sequences
+        Feedforward input is (B, C, H, W) and returns (B, features_dim).
+        Recurrent input is (B, T, C, H, W), with 4D treated as T=1.
+        Recurrent output is (final_features, final_state). State is an (h, c)
+        tuple for LSTM or a single h tensor for GRU, with each tensor shaped
+        (layers, B, hidden_size). None starts from the fixed or learned
+        templates. Supplied state is detached and no state is cached.
+        """
         if self.use_rnn:
-            # expects input of shape (B, T, C, H, W) (sequence of frames)
-            B, T, C, H, W = x.shape
-            x = x.view(B * T, C, H, W)
-
-            if self.rnn_type.upper() == "LSTM":
-                if not (isinstance(hidden, tuple) and len(hidden) == 2):
-                    raise ValueError("For LSTM, hidden state must be a tuple (h, c).")
-            else:
-                if not isinstance(hidden, torch.Tensor):
-                    raise ValueError(
-                        f"For GRU, hidden state must be a single tensor. {type(hidden)}"
-                    )
-            if hidden is not None:
-                hidden = (
-                    tuple([h.detach() for h in hidden])
-                    if self.rnn_type.upper() == "LSTM"
-                    else hidden.detach()
+            if x.ndim == 4:
+                x = x.unsqueeze(1)
+            elif x.ndim != 5:
+                raise ValueError(
+                    f"Recurrent input must be 4D or 5D (B, [T,] C, H, W), got {tuple(x.shape)}"
                 )
-
-        else:
-            B = x.shape[0]
-            T = 1  # No sequence dimension
+            B, T, C, H, W = x.shape
+            if B == 0 or T == 0:
+                raise ValueError(f"Recurrent input needs nonempty batch and time axes, got B={B}, T={T}")
+            x = x.reshape(B * T, C, H, W)
 
         # --- CNN Feature Extraction ---
         x = self.coord_conv(x)  # (B*T, 32, H', W')
@@ -779,27 +791,10 @@ class AtariCNN_Final(nn.Module):
 
 
         if self.use_rnn:
-            # Reshape for RNN: (B*T, d_model) -> (B, T, d_model)
-
-            if hidden is None:
-                if self.rnn_type.upper() == "LSTM":
-                    h = self.h0.expand(-1, B, -1).contiguous()  # (1, B, H)
-                    c = self.c0.expand(-1, B, -1).contiguous()
-                    hidden = (h, c)
-                else:  # GRU
-                    hidden = self.h0.expand(-1, B, -1).contiguous()
-            fused = fused.view(B, T, -1)  # (B, T, d_model)
-            out, hidden = self.rnn(fused, hidden)  # out: (B, T, rnn_hidden_size)
-
-            # Use last time-step's output
-            out = out[:, -1, :]  # (B, rnn_hidden_size)
-            out = self.final_fc(out)  # (B, 512)
-            return out, hidden
-        else:
-            # No RNN: (B*T, d_model) = (B, d_model) if T=1
-
-            out = self.final_fc(fused)  # (B*T, 512)
-            return out
+            sequence = fused.reshape(B, T, -1)
+            out, final_state = self.rnn(sequence, self._resolve_recurrent_state(hidden, sequence))
+            return self.final_fc(out[:, -1, :]), final_state
+        return self.final_fc(fused)
 
 class SB3AtariCNN_Final(BaseFeaturesExtractor):
     """

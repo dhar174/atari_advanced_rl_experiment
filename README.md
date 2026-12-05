@@ -126,6 +126,28 @@ reported as `legacy_overwrite` and their saved weights are loaded unchanged.
 That provenance label is not selectable for new training. Fresh seeded
 weights are not expected to match the old overwrite behavior.
 
+### Native LSTM and GRU state
+
+Direct Python callers can construct `AtariCNN_Final(use_rnn=True,
+rnn_type="LSTM")` or select `"GRU"`. Pass prepared frame stacks as
+`[batch, time, channels, height, width]` or omit the time axis for a single
+step. The result is `(final_features, final_state)`. Features come from the
+last step and have shape `[batch, features_dim]`. State is an `(h, c)` tuple
+for LSTM or one `h` tensor for GRU, with each tensor shaped
+`[layers, batch, hidden_size]`.
+
+Omit `hidden` or pass `hidden=None` to start each batch item from the same
+seed. The default seeds are fixed zero buffers. With `learnable_init=True`
+they are zero-initialized parameters that receive gradients when used. To
+continue a sequence, pass its returned state as `hidden` on the next call.
+Supplied state must match the current batch, device, and recurrent input
+dtype. It is detached at entry, so gradients do not cross calls. The encoder
+does not store state between calls or return per-step features.
+
+This contract is for the native encoder. The pinned SB3 runner stays
+feedforward. The recurrent adapter, actor and replay state ownership, and
+per-step learner outputs are separate work.
+
 ### Evaluate a saved checkpoint
 
 Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.
