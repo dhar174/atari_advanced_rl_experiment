@@ -16,6 +16,10 @@ from .coordinates import (
 )
 from .init_profiles import DEFAULT_INIT_PROFILE, NEAR_IDENTITY_INIT_PROFILE, validate_init_profile
 from .initialization import InitializationPlan, Rule, claim_attention, claim_embedding, tensor_statistics
+from .model_widths import (
+    DEFAULT_FEATURES_DIM, DEFAULT_FF_DIM, DEFAULT_NUM_HEADS, DEFAULT_RNN_HIDDEN_SIZE,
+    DEFAULT_SB3_D_MODEL, scale_group_count, validate_model_widths,
+)
 from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
 from .se_capacity import (
     DEFAULT_SE_MODE, HISTORICAL_SE_MULTIPLIER, SE_STAGE_CHANNELS, positive_int, resolve_se_capacity,
@@ -552,6 +556,9 @@ class AtariCNN_Final(nn.Module):
         se_hidden_channels=None,
         init_profile=DEFAULT_INIT_PROFILE,
     ):
+        d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
+            d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
+        )
         super().__init__()
         self.init_profile = validate_init_profile(init_profile)
         se_capacity = resolve_se_capacity(
@@ -583,12 +590,10 @@ class AtariCNN_Final(nn.Module):
             block2_channels, block3_channels, stride=1, groups=1, max_groups_gn=4,
             se_hidden_channels=hidden3,
         )
-        def valid_num_groups(num_groups, num_channels):
-            return max(1, min(num_groups, num_channels))
-
-        self.gn_small  = nn.GroupNorm(valid_num_groups(4, d_model), d_model)
-        self.gn_medium = nn.GroupNorm(valid_num_groups(4, d_model), d_model)
-        self.gn_large  = nn.GroupNorm(valid_num_groups(4, d_model), d_model)
+        num_groups = scale_group_count(d_model)
+        self.gn_small  = nn.GroupNorm(num_groups, d_model)
+        self.gn_medium = nn.GroupNorm(num_groups, d_model)
+        self.gn_large  = nn.GroupNorm(num_groups, d_model)
 
 
         # Fuse multi-scale outputs
@@ -645,6 +650,21 @@ class AtariCNN_Final(nn.Module):
 
     def _initialize_weights(self):
         initialize_vision(self, self.init_profile)
+
+    def width_diagnostics(self) -> dict:
+        """Report realized layer widths and GroupNorm choices without a forward pass."""
+        attention = self.attention_block.attn_small
+        return {
+            "d_model": self.proj_small.out_channels,
+            "features_dim": self.final_fc.out_features,
+            "num_heads": attention.mha.num_heads,
+            "ff_dim": attention.ff[0].out_features,
+            "rnn_hidden_size": self.rnn.hidden_size if self.use_rnn else None,
+            "group_norm": {
+                name: {"channels": norm.num_channels, "groups": norm.num_groups}
+                for name, norm in self.named_modules() if isinstance(norm, nn.GroupNorm)
+            },
+        }
 
     def initialization_diagnostics(self) -> dict:
         """Inspect the initial feedforward gates on a fixed, RNG-free image batch."""
@@ -819,14 +839,14 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
     def __init__(
         self,
         observation_space,  # Required by SB3's BaseFeaturesExtractor
-        features_dim=512,
-        d_model=256,
-        num_heads=4,
-        ff_dim=512,
+        features_dim=DEFAULT_FEATURES_DIM,
+        d_model=DEFAULT_SB3_D_MODEL,
+        num_heads=DEFAULT_NUM_HEADS,
+        ff_dim=DEFAULT_FF_DIM,
         p_dropout=0.1,
         use_rnn=False,
         rnn_type="LSTM",
-        rnn_hidden_size=512,
+        rnn_hidden_size=DEFAULT_RNN_HIDDEN_SIZE,
         *,
         coord_mode=DEFAULT_COORD_MODE,
         coord_num_freq=DEFAULT_COORD_NUM_FREQ,
@@ -836,13 +856,9 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         se_hidden_channels=None,
         init_profile=DEFAULT_INIT_PROFILE,
     ):
-        if features_dim <= 0 or features_dim is None:
-            raise ValueError("features_dim must be a positive integer.")
-        if d_model < features_dim:
-            print(
-                f"Warning: d_model ({d_model}) is less than features_dim ({features_dim}). Increasing d_model to at least {features_dim}."
-            )
-            d_model = max(d_model, features_dim)
+        d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
+            d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
+        )
 
         super().__init__(observation_space, features_dim)
 

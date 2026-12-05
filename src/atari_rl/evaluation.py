@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from stable_baselines3 import DQN
+from stable_baselines3.common.save_util import load_from_zip_file
 from stable_baselines3.common.utils import polyak_update
 from stable_baselines3.common.vec_env import VecEnv
 import torch
@@ -14,10 +15,11 @@ from .artifacts import atomic_json, checkpoint_for, module_identity, now, runtim
 from .config import resolve_dqn_image_preprocessing
 from .coordinates import CoordinateEncoding, describe_coordinate_encoding, resolve_model_coordinates
 from .init_profiles import LEGACY_INIT_PROVENANCE, model_init_profile
+from .model_widths import sb3_width_settings, validate_model_widths
 from .protocol import make_env
-from .se_capacity import SECapacity, resolve_model_se_capacity
-from .training import seed_process, validate_dqn_image_space
-from .vision import sinusoidal_frequency_bands
+from .se_capacity import SE_STAGE_CHANNELS, SECapacity, resolve_model_se_capacity
+from .training import reference_model_widths, seed_process, validate_dqn_image_space
+from .vision import SB3AtariCNN_Final, sinusoidal_frequency_bands
 
 
 def collect_episodes(env, policy, *, episodes: int, seed: int, deterministic: bool) -> list[dict]:
@@ -211,6 +213,73 @@ def checkpoint_initialization_profile(model: DQN, config: dict) -> str:
     return saved
 
 
+def _width_projections_match(state: dict, width: int, features: int) -> bool:
+    shapes = {
+        f"cnn.proj_{scale}.weight": (width, channels, 1, 1)
+        for scale, channels in zip(("small", "medium", "large"), SE_STAGE_CHANNELS, strict=True)
+    }
+    shapes.update({"cnn.final_fc.weight": (features, width), "linear.0.weight": (features, features)})
+    for network in ("q_net", "q_net_target"):
+        for name, shape in shapes.items():
+            tensor = state.get(f"{network}.features_extractor.{name}")
+            if not isinstance(tensor, torch.Tensor) or tensor.shape != shape:
+                return False
+    return True
+
+
+def _load_checkpoint_with_widths(path: Path, manifest: dict) -> tuple[DQN, dict]:
+    """Load the reference graph strictly, restoring a proven v1 width expansion."""
+    training = manifest["training"]
+    expected = sb3_width_settings(manifest["config"]["model"])
+    requested, features = expected["d_model"], expected["features_dim"]
+    if type(features) is not int or features < 1 or expected["use_rnn"]:
+        raise ValueError("reference checkpoint model widths require positive features_dim and no recurrence")
+
+    valid_request = type(requested) is int and requested > 0
+    comparable_request = type(requested) in (int, bool) or (
+        type(requested) is float and math.isfinite(requested)
+    )
+    legacy_candidate = "model_widths" not in training and comparable_request and requested < features
+    if not valid_request and not legacy_candidate:
+        raise ValueError("reference checkpoint model widths require a positive integer d_model")
+
+    custom_objects = {"buffer_size": 1, "seed": None}
+    realized = requested
+    if legacy_candidate:
+        # The old wrapper saved the requested kwargs even when it widened both
+        # graphs or replaced a finite but invalid width. Inspect the digest-
+        # checked ZIP before choosing the strict constructor's effective width.
+        data, params, _ = load_from_zip_file(path, device="cpu", custom_objects=custom_objects)
+        policy = data["policy_kwargs"]
+        kwargs = policy.get("features_extractor_kwargs", {})
+        if (policy.get("features_extractor_class") is not SB3AtariCNN_Final
+                or json.dumps(sb3_width_settings(kwargs), sort_keys=True) != json.dumps(expected, sort_keys=True)):
+            raise ValueError("checkpoint model widths do not match manifest model settings")
+        state = params["policy"]
+        if not (valid_request and _width_projections_match(state, requested, features)):
+            if features % min(4, features) or not _width_projections_match(state, features, features):
+                raise ValueError("checkpoint model widths disagree across projections or Q-networks")
+            realized = features
+            custom_objects["policy_kwargs"] = {
+                **policy, "features_extractor_kwargs": {**kwargs, "d_model": realized},
+            }
+
+    effective = dict(expected, d_model=realized)
+    validate_model_widths(**effective)
+    model = DQN.load(path, device="cpu", custom_objects=custom_objects)
+    saved = sb3_width_settings(model.policy_kwargs.get("features_extractor_kwargs", {}))
+    if json.dumps(saved, sort_keys=True) != json.dumps(effective, sort_keys=True):
+        raise ValueError("checkpoint model widths do not match manifest model settings")
+    observed = reference_model_widths(model, requested)
+    for name in ("d_model", "features_dim", "num_heads", "ff_dim"):
+        if observed[name] != effective[name]:
+            raise ValueError(f"checkpoint model widths disagree with realized {name}")
+    if ("model_widths" in training
+            and json.dumps(training["model_widths"], sort_keys=True) != json.dumps(observed, sort_keys=True)):
+        raise ValueError("manifest model widths do not match the restored checkpoint")
+    return model, observed
+
+
 def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str) -> dict:
     if output.exists():
         raise FileExistsError(output)
@@ -235,7 +304,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         path = checkpoint_for(run_dir, checkpoint)
         torch.set_num_threads(2)
         record["evaluator_runtime"] = runtime_identity()
-        model = DQN.load(path, device="cpu", custom_objects={"buffer_size": 1, "seed": None})
+        model, record["model_widths"] = _load_checkpoint_with_widths(path, manifest)
         validate_dqn_image_space(model.observation_space)
         if not all(network.normalize_images is True for network in (model.policy, model.q_net, model.q_net_target)):
             raise ValueError("DQN checkpoint must have SB3 image normalization enabled")

@@ -5,6 +5,7 @@ import tomllib
 
 from .coordinates import resolve_model_coordinates
 from .init_profiles import model_init_profile
+from .model_widths import MODEL_WIDTH_KEYS, sb3_width_settings, validate_model_widths
 from .se_capacity import DEFAULT_SE_MODE, SE_MODEL_KEYS, resolve_model_se_capacity
 
 SEED_LABELS = (
@@ -49,7 +50,7 @@ def resolve_dqn_image_preprocessing(settings: dict | None) -> dict[str, str]:
     return expected
 
 
-MODEL_ONLY_KEYS = SE_MODEL_KEYS | {"init_profile"}
+MODEL_ONLY_KEYS = SE_MODEL_KEYS | MODEL_WIDTH_KEYS | {"init_profile"}
 
 
 def _validate_model_placement(value: object, path: tuple[str, ...] = ()) -> None:
@@ -77,6 +78,7 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     model = dict(data["model"])
     if model["use_rnn"]:
         raise ValueError("the reference profile is feedforward; recurrent integration is tracked separately")
+    validate_model_widths(**sb3_width_settings(model))
     coordinate_encoding = resolve_model_coordinates(model)
     se_capacity = resolve_model_se_capacity(model)
     model["init_profile"] = model_init_profile(model)
