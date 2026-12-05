@@ -137,13 +137,13 @@ class StageProfiler:
         self._cycle_open = True
         if self.options.operators and phase == "steady_state" and self._operator_recorder is None:
             recorder = OperatorRecorder(self._operator_device, compile_enabled=False)
+            self._operator_recorder = recorder
             self._operator_interval = dict(phase=phase, start_counts=self.counts.copy(), status="recording")
             try:
                 recorder.__enter__()
             except BaseException:
                 self._operator_interval.update(status="failed", reason="operator_trace_start_failed")
                 raise
-            self._operator_recorder = recorder
         if self.resources is not None:
             self.resources.begin_cycle()
 
@@ -309,7 +309,9 @@ class StageProfiler:
                             config=receipt["config"], interval=interval, trace=trace)
             receipt["operators"] = write_operators(run.path / "operators.json", artifact, [trace] if trace else [])
             receipt["operators"]["status"] = interval["status"]
-            receipt["timing"]["operator_instrumented"] = trace is not None
+            receipt["timing"]["operator_instrumented"] = bool(
+                self._operator_recorder is not None and self._operator_recorder.started_trace
+            )
         atomic_json(path, receipt, replace=False)
         run.phase("training", profile={"path": path.name, "status": status, "sha256": digest(path)})
 

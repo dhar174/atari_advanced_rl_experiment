@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from contextvars import ContextVar
+from hashlib import sha256
 import json
 from threading import Lock
 from time import perf_counter_ns
@@ -64,10 +65,11 @@ def _runtime(device, cuda_activity):
         num_threads=torch.get_num_threads(), float32_matmul_precision=torch.get_float32_matmul_precision(),
         backend_flags=dict(mha_fastpath_enabled=torch.backends.mha.get_fastpath_enabled(),
                            mkldnn_enabled=torch.backends.mkldnn.enabled,
-                           flash_sdp_enabled=torch.backends.cuda.flash_sdp_enabled() if torch_cuda else None,
-                           efficient_sdp_enabled=torch.backends.cuda.mem_efficient_sdp_enabled() if torch_cuda else None,
-                           math_sdp_enabled=torch.backends.cuda.math_sdp_enabled() if torch_cuda else None,
-                           cudnn_sdp_enabled=torch.backends.cuda.cudnn_sdp_enabled() if torch_cuda else None,
+                           # These policy flags can affect SDPA on CPU too.
+                           flash_sdp_enabled=torch.backends.cuda.flash_sdp_enabled(),
+                           efficient_sdp_enabled=torch.backends.cuda.mem_efficient_sdp_enabled(),
+                           math_sdp_enabled=torch.backends.cuda.math_sdp_enabled(),
+                           cudnn_sdp_enabled=torch.backends.cuda.cudnn_sdp_enabled(),
                            cuda_matmul_allow_tf32=torch.backends.cuda.matmul.allow_tf32 if torch_cuda else None,
                            cudnn_enabled=torch.backends.cudnn.enabled if torch_cuda else None,
                            cudnn_version=torch.backends.cudnn.version() if torch_cuda else None,
@@ -78,7 +80,7 @@ def _runtime(device, cuda_activity):
 
 
 def _safe_name(name):
-    return name if len(name) <= 256 else name[:255] + '…'
+    return name if len(name) <= 256 else name[:238] + '…#' + sha256(name.encode()).hexdigest()[:16]
 
 
 def _ancestor(event, prefix):
@@ -91,7 +93,7 @@ def _ancestor(event, prefix):
 
 
 def _top(rows, key, *, allocations=False):
-    available = [row for row in rows.values() if row[key] != 0] if allocations else list(rows.values())
+    available = [row for row in rows.values() if (row[key] != 0 if allocations else row[key] > 0)]
     return sorted(available, key=lambda row: (-abs(row[key]), row['operator']))[:TOP_OPERATORS]
 
 
@@ -109,6 +111,7 @@ class OperatorRecorder:
         self.profiler = None
         self.token = None
         self.active = False
+        self.started_trace = False
 
     def __enter__(self):
         if _ACTIVE.get() is not None or self.profiler is not None:
@@ -132,25 +135,54 @@ class OperatorRecorder:
         self.profiler = torch.profiler.profile(
             activities=[cpu, cuda] if self.cuda_activity else [cpu], record_shapes=False, profile_memory=True,
         )
-        self.profiler.__enter__()
-        self.started = perf_counter_ns()
-        self.active = True
-        self.token = _ACTIVE.set(self)
+        native_started = False
+        try:
+            self.profiler.__enter__()
+            native_started = True
+            self.started_trace = True
+            self.started = perf_counter_ns()
+            self.token = _ACTIVE.set(self)
+            self.active = True
+        except BaseException as error:
+            try:
+                if native_started:
+                    self.profiler.__exit__(type(error), error, error.__traceback__)
+            except BaseException as close_error:
+                error.add_note(f'could not close partially started operator profiler: {close_error}')
+            finally:
+                if self.token is not None:
+                    _ACTIVE.reset(self.token)
+                self.profiler = None
+                self.active = False
+            raise
         return self
 
     def __exit__(self, exc_type, error, tb):
-        self.wall_ns = perf_counter_ns() - self.started
+        failures = []
         try:
-            self.profiler.__exit__(exc_type, error, tb)
-        except BaseException as close_error:
-            self.profiler = None
-            if error is None:
-                raise
-            error.add_note(f'could not close operator profile: {close_error}')
+            try:
+                self.wall_ns = perf_counter_ns() - self.started
+            except BaseException as clock_error:
+                self.wall_ns = None
+                failures.append(('read closing operator clock', clock_error))
+            try:
+                self.profiler.__exit__(exc_type, error, tb)
+            except BaseException as close_error:
+                self.profiler = None
+                failures.append(('close native operator profile', close_error))
         finally:
-            _ACTIVE.reset(self.token)
-            self.active = False
-            _KINETO_LOCK.release()
+            try:
+                _ACTIVE.reset(self.token)
+            finally:
+                self.active = False
+                _KINETO_LOCK.release()
+        if failures:
+            first = failures[0][1] if error is None else error
+            for action, failure in failures:
+                if failure is not first:
+                    first.add_note(f'could not {action}: {failure}')
+            if error is None:
+                raise first
 
     def attention(self, scale, mha, query, mask, need_weights, average):
         index = self.attention_calls_seen
@@ -196,7 +228,7 @@ class OperatorRecorder:
             if not device_event and name != '[memory]' and ':' not in name:
                 continue
             short_name = _safe_name(name)
-            row = rows[(short_name, device_event)]
+            row = rows[(name, device_event)]
             row['operator'] = short_name
             row['calls'] += 1
             if device_event:
@@ -218,19 +250,21 @@ class OperatorRecorder:
                                self_cpu_us=event.self_cpu_time_total, self_device_us=event.self_device_time_total))
         cpu_rows = {key: row for key, row in rows.items() if not key[1]}
         device_rows = {key: row for key, row in rows.items() if key[1]}
+        device_ranks = _top(device_rows, 'self_device_us') if self.cuda_activity else None
         if self.cuda_activity:
-            self.runtime['device_timing_status'] = 'observed' if device_rows else 'no_events_observed'
+            self.runtime['device_timing_status'] = 'observed' if device_ranks else 'no_events_observed'
         attention = []
         for tag, call in self.calls:
             descendants = attention_events[tag]
             root = attention_roots.get(tag)
             observed = Counter(evt.name for evt in descendants
                                if evt.name in (*_BACKENDS, _PUBLIC_SDPA, *_PRODUCTS, *_SOFTMAX))
-            kernels = Counter(_safe_name(kernel.name) for evt in descendants for kernel in evt.kernels)
+            kernels = Counter(kernel.name for evt in descendants for kernel in evt.kernels)
             attention.append(dict(
                 call=call, scope=tag, stage=_ancestor(root, _STAGE) if root is not None else None,
                 self_attention_dispatch=classify_dispatch(descendants), observed_operators=dict(observed),
-                linked_device_kernels=dict(kernels.most_common(10)) if self.cuda_activity else None,
+                linked_device_kernels={_safe_name(name): n for name, n in kernels.most_common(10)}
+                if self.cuda_activity else None,
                 inclusive_cpu_us=root.cpu_time_total if root is not None else None,
                 cpu_net_bytes=root.cpu_memory_usage if root is not None else None,
                 device_net_bytes=root.device_memory_usage if root is not None and self.cuda_activity else None,
@@ -238,7 +272,7 @@ class OperatorRecorder:
         saved = (excerpt + fallback)[:self.max_events]
         return dict(
             runtime=self.runtime, wall_ns=self.wall_ns, top_self_cpu=_top(cpu_rows, 'self_cpu_us'),
-            top_self_device=_top(device_rows, 'self_device_us') if self.cuda_activity else None,
+            top_self_device=device_ranks,
             top_abs_self_cpu_net_bytes=_top(cpu_rows, 'self_cpu_net_bytes', allocations=True),
             top_abs_self_device_net_bytes=_top(cpu_rows, 'self_device_net_bytes', allocations=True)
             if self.cuda_activity else None,

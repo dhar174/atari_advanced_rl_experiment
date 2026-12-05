@@ -1,10 +1,12 @@
 from types import SimpleNamespace
+from contextvars import ContextVar
 import json
+from threading import Lock
 
 import pytest
 import torch
 
-from atari_rl.operators import OperatorRecorder, classify_dispatch, write_operators
+from atari_rl.operators import OperatorRecorder, _safe_name, classify_dispatch, write_operators
 from atari_rl.vision import SimpleAttentionBlock
 
 
@@ -52,6 +54,65 @@ def test_operator_trace_closes_after_failure_and_does_not_change_backend_flags()
         torch.ones(5).sum()
     assert recorder.report()['top_self_cpu']
     assert baseline == (torch.are_deterministic_algorithms_enabled(), torch.backends.mha.get_fastpath_enabled())
+
+
+def test_cpu_receipt_records_sdp_flags_that_affect_actual_dispatch():
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    block = SimpleAttentionBlock(8, 2, 16, attention_dropout=0).train()
+    baseline = torch.backends.cuda.flash_sdp_enabled()
+    with sdpa_kernel(SDPBackend.MATH), OperatorRecorder('cpu') as recorder:
+        block(torch.zeros(1, 7, 8))
+    result = recorder.report()
+    assert result['runtime']['backend_flags']['math_sdp_enabled'] is True
+    assert result['runtime']['backend_flags']['flash_sdp_enabled'] is False
+    assert result['attention'][0]['self_attention_dispatch'] == 'sdpa_math'
+    assert torch.backends.cuda.flash_sdp_enabled() is baseline
+
+
+@pytest.mark.parametrize('when', ['start', 'stop', 'stop_with_workload_error'])
+def test_native_profiler_is_closed_when_timer_raises(monkeypatch, when):
+    from atari_rl import operators
+
+    class FakeKineto:
+        entered = closed = False
+
+        def __enter__(self):
+            self.entered = True
+
+        def __exit__(self, *_):
+            self.closed = True
+
+    fake = FakeKineto()
+    lock = Lock()
+    active = ContextVar('test_trace', default=None)
+    mock_ticks = iter([True] if when == 'start' else [False, True])
+
+    def clock():
+        if next(mock_ticks):
+            raise KeyboardInterrupt('test timer interrupted')
+        return 1
+
+    monkeypatch.setattr(operators, '_KINETO_LOCK', lock)
+    monkeypatch.setattr(operators, '_ACTIVE', active)
+    monkeypatch.setattr(operators, 'perf_counter_ns', clock)
+    monkeypatch.setattr(torch.profiler, 'profile', lambda **_: fake)
+    expected = RuntimeError if when == 'stop_with_workload_error' else KeyboardInterrupt
+    with pytest.raises(expected) as error:
+        with OperatorRecorder('cpu') as recorder:
+            if when == 'stop_with_workload_error':
+                raise RuntimeError('original workload error')
+    if when == 'stop_with_workload_error':
+        assert str(error.value) == 'original workload error'
+        assert any('test timer interrupted' in note for note in error.value.__notes__)
+        assert not recorder.active
+    assert fake.entered and fake.closed and not lock.locked() and active.get() is None
+
+
+def test_shortened_kernel_labels_remain_distinct():
+    front = 'cuda::kernel<' + 'abcdefghijklmnop' * 25
+    left, right = _safe_name(front + 'float>'), _safe_name(front + 'double>')
+    assert left != right and len(left) <= 256 and len(right) <= 256
 
 
 def test_serialized_byte_cap_preserves_dispatch_and_trims_events(tmp_path, monkeypatch):

@@ -244,13 +244,14 @@ class EvaluationAttention:
         if self.dispatch:
             no_weights, with_capture = normal.report(), captured.report()
             finite = bool(baseline.isfinite().all() and output.isfinite().all())
-            difference = (baseline - output).abs().max().item() if finite else None
+            difference = (baseline.double() - output.double()).abs().max().item() if finite else None
             receipt = dict(
                 schema_version=1, **identity, episode=episode, step=step, observation_sha256=observation_sha256,
                 requested_scales=self.scales, requested_heads=self.heads, skipped=capture.skipped,
                 retained_bytes={item.scale: item.weights.numel() * item.weights.element_size() for item in capture.maps},
                 output_agreement=dict(finite=finite, equal=torch.equal(baseline, output), max_abs_difference=difference,
-                                      greedy_action_equal=torch.equal(baseline.argmax(-1), output.argmax(-1))),
+                                      greedy_action_equal=torch.equal(baseline.argmax(-1), output.argmax(-1))
+                                      if finite else None),
                 no_weights=no_weights, with_capture=with_capture,
             )
             result['dispatch'] = write_operators(self.directory / 'attention-dispatch.json', receipt,

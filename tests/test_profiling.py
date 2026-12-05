@@ -456,3 +456,28 @@ def test_operator_profile_measures_only_first_eligible_cycle(tmp_path, monkeypat
     assert {'atari.stage.learner_encoder_online', 'atari.stage.learner_encoder_target'} <= stages
     assert all(row['call']['need_weights'] is False for row in trace['attention'])
     assert profile['phases']['steady_state']['rollouts'] == 2
+
+
+def test_failed_operator_publication_still_marks_execution_instrumented(tmp_path, monkeypatch):
+    from atari_rl.operators import OperatorRecorder
+
+    config = toy_config()
+    config['dqn']['gradient_steps'] = 1
+    env = Images()
+    monkeypatch.setattr('atari_rl.training.make_env', lambda *_a, **_kw: (env, config['protocol'], None))
+    close = OperatorRecorder.__exit__
+
+    def fail_after_stop(self, *args):
+        close(self, *args)
+        self.profiler = None
+        raise RuntimeError('test lost the collected operator trace')
+
+    monkeypatch.setattr(OperatorRecorder, '__exit__', fail_after_stop)
+    path = tmp_path / 'failed-operators'
+    with pytest.raises(RuntimeError, match='test lost the collected operator trace'):
+        with Run(path, {'config': config}) as run:
+            train_reference(run, config, seeds_for(42), profile=ProfileOptions(warmup_rollouts=0, operators=True))
+    profile = json.loads((path / 'profile.json').read_text())
+    data = json.loads((path / 'operators.json').read_text())
+    assert data['trace'] is None and data['interval']['status'] == 'failed'
+    assert profile['timing']['operator_instrumented']
