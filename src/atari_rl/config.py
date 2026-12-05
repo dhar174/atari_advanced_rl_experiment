@@ -4,6 +4,7 @@ from pathlib import Path
 import tomllib
 
 from .coordinates import resolve_model_coordinates
+from .se_capacity import DEFAULT_SE_MODE, resolve_model_se_capacity
 
 SEED_LABELS = (
     "train_python", "train_numpy", "train_torch", "train_env", "train_action", "train_observation",
@@ -61,6 +62,8 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     if model["use_rnn"]:
         raise ValueError("the reference profile is feedforward; recurrent integration is tracked separately")
     coordinate_encoding = resolve_model_coordinates(model)
+    se_capacity = resolve_model_se_capacity(model)
+    model.setdefault("se_mode", DEFAULT_SE_MODE)
     model.update(
         coord_mode=coordinate_encoding["mode"],
         coord_num_freq=coordinate_encoding["num_freq"],
@@ -79,5 +82,6 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
         "schema_version": 1, "protocol_name": protocol, "budget_name": budget,
         "protocol": spec, "budget": values, "model": model, "dqn": data["dqn"],
         "coordinate_encoding": coordinate_encoding,
+        "se_capacity": se_capacity,
         "image_preprocessing": resolve_dqn_image_preprocessing(data.get("image_preprocessing")),
     }

@@ -14,6 +14,7 @@ from .artifacts import atomic_json, checkpoint_for, module_identity, now, runtim
 from .config import resolve_dqn_image_preprocessing
 from .coordinates import CoordinateEncoding, describe_coordinate_encoding, resolve_model_coordinates
 from .protocol import make_env
+from .se_capacity import SECapacity, resolve_model_se_capacity
 from .training import seed_process, validate_dqn_image_space
 from .vision import sinusoidal_frequency_bands
 
@@ -172,6 +173,30 @@ def checkpoint_coordinate_encoding(model: DQN, config: dict) -> CoordinateEncodi
     return expected
 
 
+def checkpoint_se_capacity(model: DQN, config: dict) -> SECapacity:
+    """Check both the derivation and the realized SE capacity of the checkpoint."""
+    expected = resolve_model_se_capacity(config["model"])
+    declared = config.get("se_capacity", expected)
+    # Compare JSON values strictly so that a bool or float cannot stand in for an int.
+    if json.dumps(declared, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("manifest SE capacity does not match its model settings")
+    saved = resolve_model_se_capacity(model.policy_kwargs.get("features_extractor_kwargs", {}))
+    if saved != expected:
+        raise ValueError("checkpoint SE settings do not match its manifest")
+    for name, network in (("online", model.q_net), ("target", model.q_net_target)):
+        cnn = network.features_extractor.cnn
+        for block in expected["blocks"]:
+            layer = getattr(cnn, block["name"]).se
+            channels, hidden = block["channels"], block["hidden_channels"]
+            if (
+                layer.fc1.weight.shape != (hidden, channels, 1, 1)
+                or layer.fc2.weight.shape != (channels, hidden, 1, 1)
+                or sum(parameter.numel() for parameter in layer.parameters()) != block["parameter_count"]
+            ):
+                raise ValueError(f"{name} checkpoint SE capacity does not match {block['name']}")
+    return expected
+
+
 def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str) -> dict:
     if output.exists():
         raise FileExistsError(output)
@@ -202,6 +227,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
             raise ValueError("DQN checkpoint must have SB3 image normalization enabled")
         record["image_preprocessing"] = preprocessing
         record["coordinate_encoding"] = checkpoint_coordinate_encoding(model, manifest["config"])
+        record["se_capacity"] = checkpoint_se_capacity(model, manifest["config"])
         seed_process(seeds, "eval")
         model.action_space.seed(seeds["eval_policy_action"])
         env, effective, _ = make_env(manifest["config"]["protocol"], training=False, env_seed=seeds["eval_env"],

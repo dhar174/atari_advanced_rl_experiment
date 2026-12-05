@@ -60,6 +60,36 @@ The `[model]` settings `coord_mode`, `coord_num_freq`, and `coord_normalize` def
 
 Manifests and evaluation receipts record the effective coordinate settings and channel count. Evaluation checks that both saved Q-networks match the manifest, including the restored band values for sinusoidal mode. Older v1 runs without these settings retain the original four-band normalized sinusoidal path.
 
+### Squeeze-and-excitation capacity
+
+The `[model]` settings choose the hidden width of each existing SE gate. They
+do not change the visual feature shape or the gate operation.
+
+| Settings | Hidden widths for blocks 1–3 | SE parameters per extractor |
+| --- | --- | ---: |
+| `se_mode = "expanded"` (default) | 768, 1024, 1024 | 338,864 |
+| `se_mode = "compact"` with ratio 16 (default for compact) | 3, 4, 4 | 1,499 |
+| `se_hidden_channels = [7, 11, 19]` (example override) | 7, 11, 19 | 4,725 |
+
+Expanded mode uses 16 times the input channels. Compact mode uses
+`max(1, channels // se_reduction_ratio)`. The ratio is only accepted in
+compact mode. An explicit list of three positive integer widths overrides
+either mode's derived widths and is recorded as `explicit`. Any supplied
+ratio must still be valid. Compact and explicit settings are labeled capacity
+comparisons, not replacements for the historical reference.
+
+`se_capacity` in the manifest config and evaluation receipt reports the
+effective mode, ratio if used, and the per-block and total parameter counts.
+The evaluator checks the saved settings and realized capacity in both Q-networks.
+Older v1 runs without SE settings still load as expanded. Use the matching
+configuration for a saved checkpoint. Weights are not resized across capacities.
+
+For direct Python callers of `SEBlock` or `ResidualGatedBlock`, rename the old
+multiplicative keyword `reduction_factor` to `channel_multiplier`. Positional
+multiplier calls retain their old meaning.
+
+### Evaluate a saved checkpoint
+
 Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.
 
 ```sh

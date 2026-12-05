@@ -41,6 +41,7 @@ use_rnn = false
 coord_mode = "sinusoidal"
 coord_num_freq = 4
 coord_normalize = true
+se_mode = "expanded"
 
 [dqn]
 learning_rate = 0.0001
