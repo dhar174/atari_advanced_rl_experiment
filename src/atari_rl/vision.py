@@ -11,6 +11,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
+from .attention_diagnostics import (
+    MAX_BYTES, capture_state, check_layout, render_attention, suspend_attention_capture, weight_bytes,
+)
 from .coordinates import (
     DEFAULT_COORD_MODE, DEFAULT_COORD_NORMALIZE, DEFAULT_COORD_NUM_FREQ, describe_coordinate_encoding,
 )
@@ -372,21 +375,30 @@ class SimpleAttentionBlock(nn.Module):
         self.norm2 = nn.LayerNorm(d_model)
 
     # --------------------------------------------------------------------- #
-    def forward(self, x, key_padding_mask=None):
+    def forward(self, x, key_padding_mask=None, *, grid=None, batch_time=None):
         # Pre-norm transformer
 
         # --- 1. Attention Block ---
         x_norm = self.norm1(x)
 
-        # Standard nn.MultiheadAttention returns (attn_output, attn_output_weights)
+        capture, legacy = capture_state(self)
+        selected = capture.select(self, x_norm, grid, batch_time) if capture is not None else None
+        legacy = legacy and weight_bytes(x_norm, self.mha.num_heads) <= MAX_BYTES
+        # Keep the no-weights dispatch unless this forward is selected.
         attn_out, attn_weights = self.mha(
             x_norm, x_norm, x_norm,
             key_padding_mask=key_padding_mask,
-            need_weights=self.record_attention or False
+            need_weights=legacy or selected is not None,
+            average_attn_weights=selected is not None and not selected[1],
         )
 
-        if self.record_attention and attn_weights is not None:
-            self.attention_maps.append(attn_weights.detach().cpu())
+        if selected is not None:
+            capture.retain(selected, attn_weights, grid)
+        elif legacy:
+            batch, tokens, _ = x_norm.shape
+            check_layout(attn_weights, (batch, self.mha.num_heads, tokens, tokens))
+            self.attention_maps.clear()
+            self.attention_maps.append(attn_weights.detach().to(device='cpu', copy=True))
 
         x = x + attn_out
 
@@ -411,25 +423,12 @@ class SimpleAttentionBlock(nn.Module):
     # --------------------------------------------------------------------- #
     def visualize_attention(self, save_path: str | None = None):
         """Heat-map the most recent attention matrix (batch 0)."""
-        import matplotlib.pyplot as plt
-        import seaborn as sns
-
         if not self.attention_maps:
             print("No attention maps recorded.")
             return
 
-        attn_map = self.attention_maps[-1][0]   # (num_heads, N, N)
-
-        fig, axes = plt.subplots(1, attn_map.shape[0], figsize=(15, 3))
-        for head_idx, head_attn in enumerate(attn_map):
-            sns.heatmap(head_attn, ax=axes[head_idx], cmap="viridis")
-            axes[head_idx].set_title(f"Head {head_idx + 1}")
-            axes[head_idx].axis("off")
-
-        plt.tight_layout()
-        if save_path:
-            plt.savefig(save_path)
-        plt.close()
+        attn_map = self.attention_maps[-1][0]
+        render_attention(attn_map, tuple(range(self.mha.num_heads)), save_path)
 
 
 
@@ -448,7 +447,7 @@ class MultiScaleAttentionBlock(nn.Module):
         # Final linear layer to fuse the outputs from all three scales
         self.final_linear = nn.Linear(3 * d_model, d_model)
 
-    def forward(self, small_feat, medium_feat, large_feat):
+    def forward(self, small_feat, medium_feat, large_feat, *, grids=(None, None, None), batch_time=None):
         """
         Args:
             small_feat (torch.Tensor): Features from the smallest scale, shape (B, N_small, d_model)
@@ -459,9 +458,9 @@ class MultiScaleAttentionBlock(nn.Module):
             torch.Tensor: Fused output, shape (B, d_model)
         """
         # Apply attention to each scale
-        small_out = self.attn_small(small_feat)  # (B, N_small, d_model)
-        medium_out = self.attn_medium(medium_feat)  # (B, N_medium, d_model)
-        large_out = self.attn_large(large_feat)  # (B, N_large, d_model)
+        small_out = self.attn_small(small_feat, grid=grids[0], batch_time=batch_time)
+        medium_out = self.attn_medium(medium_feat, grid=grids[1], batch_time=batch_time)
+        large_out = self.attn_large(large_feat, grid=grids[2], batch_time=batch_time)
 
         # Pool over the sequence dimension (N) to get a single vector per scale
         small_out = small_out.mean(dim=1)  # (B, d_model)
@@ -726,8 +725,6 @@ class AtariCNN_Final(nn.Module):
         handles = []
         modules = tuple(self.named_modules())
         training_flags = [(module, module.training) for _, module in modules]
-        attention_flags = [(module, module.record_attention) for _, module in modules
-                           if isinstance(module, SimpleAttentionBlock)]
 
         def capture(name):
             def hook(_module, _inputs, output):
@@ -744,20 +741,16 @@ class AtariCNN_Final(nn.Module):
 
         try:
             self.eval()
-            for module, _ in attention_flags:
-                module.record_attention = False
             for path, module in modules:
                 gate = _sigmoid_gate(module)
                 if gate is not None:
                     name, layer = gate
                     handles.append(layer.register_forward_hook(capture(f"{path}.{name}")))
-            with torch.no_grad():
+            with torch.no_grad(), suspend_attention_capture():
                 self(sample)
         finally:
             for handle in handles:
                 handle.remove()
-            for module, flag in attention_flags:
-                module.record_attention = flag
             for module, flag in training_flags:
                 module.training = flag
         parameters = dict(self.named_parameters())
@@ -870,7 +863,9 @@ class AtariCNN_Final(nn.Module):
 
         # Pass through multi-scale attention block
         fused = self.attention_block(
-            small_feat, medium_feat, large_feat
+            small_feat, medium_feat, large_feat,
+            grids=(tuple(small.shape[-2:]), tuple(medium.shape[-2:]), tuple(large.shape[-2:])),
+            batch_time=(B, T) if self.use_rnn else None,
         )  # (B*T, d_model)
 
 

@@ -99,6 +99,40 @@ than treated as evidence of the leaf's limit.
 20. It does not stop training or change the batch size. Unmeasured or
 inapplicable storage is not counted as zero.
 
+### Bounded attention visualization
+
+Normal training and evaluation request no attention weights. To inspect a
+saved checkpoint, install the diagnostics extra and run independently of the
+original run. The artifact directory and new receipt must be outside it.
+
+```sh
+uv run --locked --extra diagnostics python -m atari_rl evaluate \
+  --run-dir runs/assault-legacy-smoke --output runs/attention-eval.json \
+  --attention-output runs/attention-maps --attention-at 0:0 \
+  --attention-scale all --attention-heads 0,3
+```
+
+Episode, step, and head indices are zero-based. Defaults are episode 0,
+step 0, all three scales, and averaged heads. Select at most eight samples
+using repeated `--attention-at`. Unreached samples and over-budget captures
+are reported in the index. The normal rollout selects all actions, and
+only the requested observations are forwarded again for diagnostics.
+
+PyTorch returns `[batch, query, key]` for averaged weights and
+`[batch, head, query, key]` for per-head weights. Each figure plots a single
+sample as query-by-key matrices. Its index records the checkpoint digest,
+observation hash, episode and step, scale, requested heads, and the
+branch's feature-map geometry. Token `row * width + column` describes both
+axes for that branch. Weights are diagnostic views of this particular
+forward pass and do not establish that a region caused an action.
+
+The dense weight estimate per call and retained CPU maps have separate
+64 MiB ceilings. These limits are not measurements of peak memory. The
+Python `capture_attention` scope can select a batch/time row and lower
+the budgets or capture frequency. `record_attention=True` on a standalone
+block still supports `visualize_attention()` and `pop_attention_maps()`
+and keeps only the latest in-budget per-head capture.
+
 ### Atari image normalization
 
 Environment observations and replay images are CHW `uint8` pixels in `[0, 255]`. The visual encoder receives `float32` pixels in `[0, 1]`, with no change to channel, batch, or time layout.
