@@ -99,6 +99,31 @@ than treated as evidence of the leaf's limit.
 20. It does not stop training or change the batch size. Unmeasured or
 inapplicable storage is not counted as zero.
 
+### Bounded operator and attention-dispatch profiling
+
+Add `--profile-operators` to `run --profile` to trace the first complete
+measured collection-plus-update cycle after warm-up. The trace accepts one
+environment lane, at most four vector steps, one update, and a batch of at
+most 32. The run still completes normally. The stage profile links
+`operators.json` by checksum and marks the timings as operator-instrumented.
+Use a separate stage-only run to measure clean wall-clock throughput.
+
+The artifact records the runtime, device and backend settings, the actual
+attention inputs and requested weight mode, and observed operator events.
+It ranks self time and signed profiler allocation deltas, which are not
+peak allocator or process-memory measurements. It preserves a bounded event
+excerpt and dispatch evidence rather than exporting a full unbounded trace.
+CUDA timing and kernel evidence are available only when observed on a
+supported CUDA run. The pinned Assault runner is CPU-only.
+
+Add `--attention-dispatch` to the attention evaluation command below with
+one selected observation. Its attention index links a paired trace of the
+same checkpoint input with ordinary no-weights attention and with the
+requested capture. It records retained bytes and output agreement without
+changing evaluation actions. The same operator in both modes is a valid
+result. Backend flags and operator names alone do not establish a speedup
+or that a GPU kernel actually ran.
+
 ### Training and evaluation counters
 
 The training manifest, stage profile, and separate evaluation receipt use

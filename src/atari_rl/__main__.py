@@ -53,6 +53,8 @@ def main():
     run.add_argument("--profile", action="store_true", help="write bounded wall-clock profile.json")
     run.add_argument("--profile-warmup-rollouts", type=int, help="update-bearing warm-up cycles (default 2)")
     run.add_argument("--profile-rollouts", type=int, help="maximum measured rollout/update cycles (default 6)")
+    run.add_argument("--profile-operators", action="store_true",
+                     help="trace operators in the first measured cycle; requires --profile")
     run.add_argument("--profile-min-headroom-percent", type=float,
                      help="reporting target for minimum free memory percentage (default 20)")
     evaluate = commands.add_parser("evaluate", help="evaluate a checkpoint from a completed training phase")
@@ -64,16 +66,17 @@ def main():
     evaluate.add_argument('--attention-at', action='append', metavar='EPISODE:STEP', help='zero-based; repeatable')
     evaluate.add_argument('--attention-scale', choices=(*SCALES, 'all'))
     evaluate.add_argument('--attention-heads', metavar='averaged|all|INDEX[,INDEX…]')
+    evaluate.add_argument('--attention-dispatch', action='store_true', help='compare actual dispatch for one sample')
     args = parser.parse_args()
     if args.command == "run":
         overrides = {field: value for field, value in (
             ("warmup_rollouts", args.profile_warmup_rollouts), ("rollouts", args.profile_rollouts),
             ("min_headroom_percent", args.profile_min_headroom_percent),
         ) if value is not None}
-        if overrides and not args.profile:
+        if (overrides or args.profile_operators) and not args.profile:
             run.error("profile options require --profile")
         try:
-            args.profile_options = ProfileOptions(**overrides) if args.profile else None
+            args.profile_options = ProfileOptions(**overrides, operators=args.profile_operators) if args.profile else None
         except ValueError as error:
             run.error(str(error))
     else:
@@ -84,10 +87,11 @@ def main():
                 heads = args.attention_heads or 'averaged'
                 if heads not in ('averaged', 'all'):
                     heads = tuple(map(int, heads.split(',')))
-                args.attention = EvaluationAttention(args.attention_output, samples, args.attention_scale or 'all', heads)
+                args.attention = EvaluationAttention(args.attention_output, samples, args.attention_scale or 'all',
+                                                     heads, dispatch=args.attention_dispatch)
             except ValueError as error:
                 evaluate.error(str(error))
-        elif args.attention_at or args.attention_scale or args.attention_heads:
+        elif args.attention_at or args.attention_scale or args.attention_heads or args.attention_dispatch:
             evaluate.error('attention options require --attention-output')
     try:
         if args.command == "run":

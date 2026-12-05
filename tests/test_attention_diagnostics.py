@@ -94,7 +94,8 @@ def test_evaluation_observations_do_not_change_trajectory():
     assert [int(obs.max()) for obs in seen.values()] == [0, 1, 0, 1]
 
 
-def test_index_identifies_different_scale_grids_and_unreached_observations(tmp_path):
+@pytest.mark.parametrize('dispatch', [False, True])
+def test_index_identifies_different_scale_grids_and_unreached_observations(tmp_path, dispatch):
     import numpy as np
     from atari_rl.artifacts import digest
     from atari_rl.attention_diagnostics import EvaluationAttention
@@ -108,17 +109,28 @@ def test_index_identifies_different_scale_grids_and_unreached_observations(tmp_p
         def forward(self, _):
             return self.scales(*(torch.zeros(1, n, 8) for n in (6, 4, 2)), grids=((2, 3), (2, 2), (1, 2)))
 
-    model = SimpleNamespace(q_net=Network(), policy=SimpleNamespace(obs_to_tensor=lambda x: (x,)))
+    model = SimpleNamespace(q_net=Network(), policy=SimpleNamespace(obs_to_tensor=lambda x: (torch.from_numpy(x),)))
     model.q_net.scales.attn_small.eval()
-    capture = EvaluationAttention(tmp_path / 'maps', [(0, 0), (0, 8)], 'all', (0, 1))
+    selected = [(0, 0)] if dispatch else [(0, 0), (0, 8)]
+    capture = EvaluationAttention(tmp_path / 'maps', selected, 'all', (0, 1), dispatch=dispatch)
     capture.observe(0, 0, np.zeros((1, 4, 84, 84), dtype=np.uint8))
     receipt = capture.write(model, capture.branches(model), tmp_path / 'eval.json', {'run_id': 'pinned'})
     index = tmp_path / receipt['path']
     assert receipt['sha256'] == digest(index)
     data = json.loads(index.read_text())
     assert data['run_id'] == 'pinned'
-    actual, missing = data['samples']
-    assert missing == {'episode': 0, 'step': 8, 'status': 'not_reached'}
+    actual, *missing = data['samples']
+    if dispatch:
+        assert not missing
+        paired_path = index.parent / actual['dispatch']['path']
+        paired = json.loads(paired_path.read_text())
+        assert actual['dispatch']['sha256'] == digest(paired_path)
+        assert actual['observation_sha256'] == paired['observation_sha256']
+        assert paired['output_agreement']['finite']
+        assert all(not row['call']['need_weights'] for row in paired['no_weights']['attention'])
+        assert all(row['call']['need_weights'] for row in paired['with_capture']['attention'])
+    else:
+        assert missing == [{'episode': 0, 'step': 8, 'status': 'not_reached'}]
     assert actual['status'] == 'captured'
     assert [(m['scale'], m['grid'], m['returned_shape']) for m in actual['maps']] == [
         ('small', [2, 3], [1, 2, 6, 6]), ('medium', [2, 2], [1, 2, 4, 4]), ('large', [1, 2], [1, 2, 2, 2]),

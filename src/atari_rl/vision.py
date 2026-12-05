@@ -27,6 +27,7 @@ from .model_widths import (
     DEFAULT_FEATURES_DIM, DEFAULT_FF_DIM, DEFAULT_NUM_HEADS, DEFAULT_RNN_HIDDEN_SIZE,
     DEFAULT_SB3_D_MODEL, scale_group_count, validate_model_widths,
 )
+from .operators import attention_annotation
 from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
 from .se_capacity import (
     DEFAULT_SE_MODE, HISTORICAL_SE_MULTIPLIER, SE_STAGE_CHANNELS, positive_int, resolve_se_capacity,
@@ -375,7 +376,7 @@ class SimpleAttentionBlock(nn.Module):
         self.norm2 = nn.LayerNorm(d_model)
 
     # --------------------------------------------------------------------- #
-    def forward(self, x, key_padding_mask=None, *, grid=None, batch_time=None):
+    def forward(self, x, key_padding_mask=None, *, grid=None, batch_time=None, scale="standalone"):
         # Pre-norm transformer
 
         # --- 1. Attention Block ---
@@ -385,12 +386,13 @@ class SimpleAttentionBlock(nn.Module):
         selected = capture.select(self, x_norm, grid, batch_time) if capture is not None else None
         legacy = legacy and weight_bytes(x_norm, self.mha.num_heads) <= MAX_BYTES
         # Keep the no-weights dispatch unless this forward is selected.
-        attn_out, attn_weights = self.mha(
-            x_norm, x_norm, x_norm,
-            key_padding_mask=key_padding_mask,
-            need_weights=legacy or selected is not None,
-            average_attn_weights=not legacy and (selected is None or not selected[2]),
-        )
+        need_weights = legacy or selected is not None
+        averaged = not legacy and (selected is None or not selected[2])
+        with attention_annotation(scale, self.mha, x_norm, key_padding_mask, need_weights, averaged):
+            attn_out, attn_weights = self.mha(
+                x_norm, x_norm, x_norm, key_padding_mask=key_padding_mask,
+                need_weights=need_weights, average_attn_weights=averaged,
+            )
 
         if selected is not None:
             capture.retain(selected, attn_weights, grid)
@@ -463,9 +465,9 @@ class MultiScaleAttentionBlock(nn.Module):
             torch.Tensor: Fused output, shape (B, d_model)
         """
         # Apply attention to each scale
-        small_out = self.attn_small(small_feat, grid=grids[0], batch_time=batch_time)
-        medium_out = self.attn_medium(medium_feat, grid=grids[1], batch_time=batch_time)
-        large_out = self.attn_large(large_feat, grid=grids[2], batch_time=batch_time)
+        small_out = self.attn_small(small_feat, grid=grids[0], batch_time=batch_time, scale="small")
+        medium_out = self.attn_medium(medium_feat, grid=grids[1], batch_time=batch_time, scale="medium")
+        large_out = self.attn_large(large_feat, grid=grids[2], batch_time=batch_time, scale="large")
 
         # Pool over the sequence dimension (N) to get a single vector per scale
         small_out = small_out.mean(dim=1)  # (B, d_model)

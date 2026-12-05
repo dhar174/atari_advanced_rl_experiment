@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 from .artifacts import atomic_json, digest
+from .operators import MAX_EVENTS, OperatorRecorder, write_operators
 
 
 MAX_BYTES = 64 * 1024 ** 2
@@ -177,7 +178,7 @@ def render_attention(weights, heads, path=None, *, title=None):
 class EvaluationAttention:
     """Keep only requested raw observations and render after the rollout ends."""
 
-    def __init__(self, directory, samples, scale, heads):
+    def __init__(self, directory, samples, scale, heads, *, dispatch=False):
         self.directory = Path(directory).resolve()
         if not 1 <= len(samples) <= MAX_SAMPLES or len(set(samples)) != len(samples):
             raise ValueError(f'choose one to {MAX_SAMPLES} distinct attention samples')
@@ -185,9 +186,12 @@ class EvaluationAttention:
             raise ValueError('attention samples must be nonnegative EPISODE:STEP pairs')
         if scale not in (*SCALES, 'all'):
             raise ValueError(f'invalid attention scale: {scale}')
+        if dispatch and len(samples) != 1:
+            raise ValueError('attention dispatch requires exactly one selected observation')
         self.samples = tuple(sorted(samples))
         self.scales = SCALES if scale == 'all' else (scale,)
         self.heads = heads
+        self.dispatch = dispatch
         self.observations = {}
 
     def validate_paths(self, run_dir, output):
@@ -211,9 +215,20 @@ class EvaluationAttention:
             heads_for(self.heads, block.mha.num_heads)
         return branches
 
-    def _render_sample(self, model, branches, episode, step, obs):
-        with torch.inference_mode(), capture_attention(branches, heads=self.heads) as capture:
-            model.q_net(model.policy.obs_to_tensor(obs)[0])
+    def _render_sample(self, model, branches, episode, step, obs, identity):
+        observation_sha256 = sha256(obs.tobytes()).hexdigest()
+        with torch.inference_mode():
+            pixels = model.policy.obs_to_tensor(obs)[0]
+            if self.dispatch:
+                normal = OperatorRecorder(pixels.device, compile_enabled=False, max_events=MAX_EVENTS // 2)
+                captured = OperatorRecorder(pixels.device, compile_enabled=False, max_events=MAX_EVENTS // 2)
+                with normal, suspend_attention_capture():
+                    baseline = model.q_net(pixels)
+                with captured, capture_attention(branches, heads=self.heads) as capture:
+                    output = model.q_net(pixels)
+            else:
+                with capture_attention(branches, heads=self.heads) as capture:
+                    model.q_net(pixels)
         maps = []
         for item in capture.maps:
             name = f'episode-{episode}-step-{step}-{item.scale}.png'
@@ -224,8 +239,23 @@ class EvaluationAttention:
                              averaged_heads=item.averaged_heads, returned_shape=item.returned_shape,
                              retained_shape=list(item.weights.shape), weight_dtype=str(item.weights.dtype),
                              grid=item.grid, token_order='row_major', batch_index=0, time_index=0))
-        return dict(status='captured' if len(maps) == len(branches) else 'partial' if maps else 'skipped',
-                    observation_sha256=sha256(obs.tobytes()).hexdigest(), maps=maps, skipped=capture.skipped)
+        result = dict(status='captured' if len(maps) == len(branches) else 'partial' if maps else 'skipped',
+                      observation_sha256=observation_sha256, maps=maps, skipped=capture.skipped)
+        if self.dispatch:
+            no_weights, with_capture = normal.report(), captured.report()
+            finite = bool(baseline.isfinite().all() and output.isfinite().all())
+            difference = (baseline - output).abs().max().item() if finite else None
+            receipt = dict(
+                schema_version=1, **identity, episode=episode, step=step, observation_sha256=observation_sha256,
+                requested_scales=self.scales, requested_heads=self.heads, skipped=capture.skipped,
+                retained_bytes={item.scale: item.weights.numel() * item.weights.element_size() for item in capture.maps},
+                output_agreement=dict(finite=finite, equal=torch.equal(baseline, output), max_abs_difference=difference,
+                                      greedy_action_equal=torch.equal(baseline.argmax(-1), output.argmax(-1))),
+                no_weights=no_weights, with_capture=with_capture,
+            )
+            result['dispatch'] = write_operators(self.directory / 'attention-dispatch.json', receipt,
+                                                 [no_weights, with_capture])
+        return result
 
     def write(self, model, branches, output, identity):
         self.directory.mkdir(parents=True, exist_ok=False)
@@ -236,7 +266,7 @@ class EvaluationAttention:
             for episode, step in self.samples:
                 obs = self.observations.pop((episode, step), None)
                 result = ({'status': 'not_reached'} if obs is None else
-                          self._render_sample(model, branches, episode, step, obs))
+                          self._render_sample(model, branches, episode, step, obs, identity))
                 rows.append(dict(episode=episode, step=step, **result))
         finally:
             self.observations.clear()
@@ -245,5 +275,6 @@ class EvaluationAttention:
         index = self.directory / 'attention.json'
         atomic_json(index, dict(schema_version=1, **identity, samples=rows, requested_scales=self.scales,
                                 requested_heads=self.heads, max_weight_bytes=MAX_BYTES,
-                                max_retained_bytes=MAX_BYTES, index_origin=0), replace=False)
+                                max_retained_bytes=MAX_BYTES, index_origin=0, dispatch_requested=self.dispatch),
+                    replace=False)
         return dict(path=relpath(index, output.resolve().parent), sha256=digest(index))
