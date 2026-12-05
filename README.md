@@ -140,9 +140,12 @@ Omit `hidden` or pass `hidden=None` to start each batch item from the same
 seed. The default seeds are fixed zero buffers. With `learnable_init=True`
 they are zero-initialized parameters that receive gradients when used. To
 continue a sequence, pass its returned state as `hidden` on the next call.
-Supplied state must match the current batch, device, and recurrent input
-dtype. It is detached at entry, so gradients do not cross calls. The encoder
-does not store state between calls or return per-step features.
+Supplied state must match the current batch, device, and normally the
+recurrent input dtype. When autocast lowers the recurrent input precision,
+the encoder passes float16, bfloat16, or float32 state through to PyTorch
+without coercing it. Supplied state is detached before recurrence, so
+gradients do not cross calls. The encoder does not store state between calls
+or return per-step features.
 
 This contract is for the native encoder. The pinned SB3 runner stays
 feedforward. The recurrent adapter, actor and replay state ownership, and

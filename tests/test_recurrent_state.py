@@ -124,6 +124,34 @@ def test_explicit_state_is_detached_without_using_learned_seed(name):
 
 
 @pytest.mark.parametrize("name", ("LSTM", "GRU"))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float16, torch.float64))
+@torch.no_grad()
+def test_explicit_state_preserves_cpu_autocast_behavior(name, dtype):
+    model = recurrent(name).eval()
+    x = pixels(3, 5)
+    h = torch.linspace(-0.4, 0.4, 21, dtype=dtype).reshape(1, 3, 7)
+    supplied = (h, h.flip(-1)) if name == "LSTM" else h
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        if dtype == torch.float64:
+            with pytest.raises(ValueError, match=r"state dtype.*bfloat16.*float64"):
+                model(x, supplied)
+            return
+
+        inputs = []
+        hook = model.rnn.register_forward_pre_hook(lambda _module, args: inputs.append(args[0]))
+        try:
+            actual = model(x, supplied)
+            resumed = model(x, actual[1])
+        finally:
+            hook.remove()
+        for result, sequence, state in zip((actual, resumed), inputs, (supplied, actual[1]), strict=True):
+            assert sequence.dtype == torch.bfloat16
+            # The underlying RNN must see the caller's precision, not a coerced state.
+            expected, expected_state = model.rnn(sequence, state)
+            assert_output_close(result, (model.final_fc(expected[:, -1, :]), expected_state))
+
+
+@pytest.mark.parametrize("name", ("LSTM", "GRU"))
 @torch.no_grad()
 def test_recurrence_carries_state_only_when_explicitly_requested(name):
     model = recurrent(name, learned=True).eval()

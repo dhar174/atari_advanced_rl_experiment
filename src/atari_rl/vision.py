@@ -726,7 +726,21 @@ class AtariCNN_Final(nn.Module):
             if state.device != sequence.device:
                 raise ValueError(f"{name} state device must be {sequence.device}, got {state.device}")
             if state.dtype != sequence.dtype:
-                raise ValueError(f"{name} state dtype must be {sequence.dtype}, got {state.dtype}")
+                # Autocast can lower the sequence precision without changing the
+                # caller's state. Let the RNN backend handle promotion as before.
+                device_type = sequence.device.type
+                autocast = (
+                    sequence.dtype in (torch.float16, torch.bfloat16)
+                    and torch.is_autocast_enabled(device_type)
+                    and sequence.dtype == torch.get_autocast_dtype(device_type)
+                )
+                if not autocast:
+                    raise ValueError(f"{name} state dtype must be {sequence.dtype}, got {state.dtype}")
+                if state.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+                    raise ValueError(
+                        f"{name} state dtype with {sequence.dtype} autocast must be "
+                        f"float16, bfloat16, or float32, got {state.dtype}"
+                    )
             # Preserve the caller-owned state boundary across forward calls.
             return state.detach()
 
