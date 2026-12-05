@@ -242,7 +242,7 @@ def test_evaluating_prior_v1_manifest_checks_actual_normalization(tmp_path, monk
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     eval_env = DummyVecEnv([ProbeImages])
     monkeypatch.setattr(evaluation, "make_env", lambda *args, **kwargs: (eval_env, {}, None))
-    monkeypatch.setattr(evaluation, "collect_episodes", lambda *args, **kwargs: [{"return": 0.0}])
+    monkeypatch.setattr(evaluation, "collect_episodes", lambda *args, **kwargs: [{"return": 0.0, "length": 2}])
     out = tmp_path / "evaluation.json"
     try:
         if not normalizes:
@@ -252,6 +252,8 @@ def test_evaluating_prior_v1_manifest_checks_actual_normalization(tmp_path, monk
         else:
             record = evaluation.evaluate_checkpoint(tmp_path, out, episodes=1, mode="deterministic")
             assert record["image_preprocessing"] == SB3_CONTRACT
+            counts = record["counters"]["windows"]["evaluation"]["counts"]
+            assert counts["evaluation_decisions"] == 2 and counts["real_agent_decisions"] is None
             assert json.loads(out.read_text())["image_preprocessing"] == SB3_CONTRACT
     finally:
         eval_env.close()

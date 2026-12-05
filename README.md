@@ -99,6 +99,40 @@ than treated as evidence of the leaf's limit.
 20. It does not stop training or change the batch size. Unmeasured or
 inapplicable storage is not counted as zero.
 
+### Training and evaluation counters
+
+The training manifest, stage profile, and separate evaluation receipt use
+counter schema version 1. Each reported window states its start and end
+counters, actual deltas, monotonic wall interval in nanoseconds, and effective
+environment and learner settings. Whole training is the `model.learn` call.
+It includes collection warm-up and excludes model setup, checkpoint I/O,
+and evaluation. Steady state is the existing post-warm-up profile window.
+Evaluation counts only its own rollout and excludes loading and diagnostics.
+
+- A **real agent decision** applies one action to one training environment.
+  A **vector step** advances the batch of environments once. The pinned
+  reference has one lane, but the counters are not interchangeable.
+- **Emulator frames** come from ALE lifetime deltas, including actual reset
+  and shortened-repeat work, and are never estimated from nominal repeat.
+  Reset actions do not count as policy decisions.
+- **Optimizer updates** count completed steps. Profiled replay samples count
+  observed batch rows. Successful, unprofiled runs on pinned uniform
+  fixed-size one-step or n-step replay derive samples from completed updates
+  and realized batch size. Failed unprofiled sampling counts are unavailable.
+- Dense DQN has one **valid learning position** per sampled transition and
+  no burn-in. A sequence learner would count valid loss positions after
+  masking, once per position, and count burn-in separately. Neither is new
+  environment experience. Evaluation decisions are recorded separately.
+
+Report named per-second rates and reuse ratios per real training decision.
+For example, one update per four vector steps is 0.25 updates per real
+decision with one lane and 0.015625 with 16 lanes. Metrics do not change
+the update cadence. Null rates identify an unavailable or zero denominator
+or a non-applicable counter. TensorBoard uses named metrics under
+`counters/whole_training/` and `counters/steady_state/`, with no generic
+`time/fps`. Historical notebook FPS remains historical, not a steady-state
+or encoder measurement.
+
 ### Bounded attention visualization
 
 Normal training and evaluation request no attention weights. To inspect a

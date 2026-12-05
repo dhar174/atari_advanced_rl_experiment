@@ -211,7 +211,7 @@ def use_synthetic_evaluation(monkeypatch, original):
                 restored.predict(sample, deterministic=True)[0],
             )
         predictions.append(restored)
-        return [{"return": 1.0}]
+        return [{"return": 1.0, "length": 1}]
 
     monkeypatch.setattr("atari_rl.evaluation.make_env", lambda *a, **kw: (Images(), {}, None))
     monkeypatch.setattr("atari_rl.evaluation.collect_episodes", checked_episode)
