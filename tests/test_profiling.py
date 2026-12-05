@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -307,7 +308,7 @@ def test_reference_profile_is_opt_in_and_linked(tmp_path, monkeypatch, enabled):
 def test_real_sb3_changed_lane_count_changes_reported_ratio(tmp_path, monkeypatch, lanes):
     config = toy_config()
     config['budget'].update(learning_starts=0, decisions=lanes * 4)
-    config['dqn'].update(train_freq=4, gradient_steps=1)
+    config['dqn'].update(train_freq=4, gradient_steps=1, target_update_interval=16)
     env = DummyVecEnv([Images for _ in range(lanes)])
     monkeypatch.setattr('atari_rl.training.make_env', lambda *_a, **_kw: (env, config['protocol'], None))
     with Run(tmp_path / 'run', {'config': config}) as run:
@@ -322,6 +323,25 @@ def test_real_sb3_changed_lane_count_changes_reported_ratio(tmp_path, monkeypatc
     assert whole['counts']['emulator_frames'] is None
     assert whole['counts']['optimizer_updates'] == 1
     assert whole['rates']['optimizer_updates_per_real_decision'] == 1 / (4 * lanes)
+
+
+def test_stock_n_step_replay_and_adaptive_cadence_are_reported(tmp_path, monkeypatch):
+    config = toy_config()
+    config['budget'].update(learning_starts=0, decisions=4)
+    config['dqn'].update(n_steps=2, gradient_steps=-1)
+    env = Images()
+    monkeypatch.setattr('atari_rl.training.make_env', lambda *_a, **_kw: (env, config['protocol'], None))
+    with Run(tmp_path / 'run', {'config': config}) as run:
+        train_reference(run, config, seeds_for(42))
+        counters = run.data['training']['counters']
+        run.phase('evaluation', status='completed')
+        run.complete()
+    whole = counters['windows']['whole_training']
+    assert whole['counts']['optimizer_updates'] == 4
+    assert whole['counts']['sampled_transitions'] == whole['counts']['sampled_valid_learning_positions'] == 8
+    assert counters['learner']['configured_gradient_steps'] == -1
+    assert counters['learner']['gradient_steps_mode'] == 'match_collected_transitions'
+    assert counters['learner']['gradient_steps_per_rollout'] == 2
 
 
 @pytest.mark.parametrize('profiled', [False, True])
@@ -350,6 +370,39 @@ def test_failed_update_reports_observed_samples_without_claiming_update(tmp_path
     assert whole['counts']['sampled_transitions'] == (2 if profiled else None)
     if profiled:
         assert counters['steady_state']['status'] == 'partial'
+
+
+@pytest.mark.parametrize('operation,key,expected', [
+    ('environment_step', 'real_agent_decisions', 1),
+    ('replay_sample', 'sampled_transitions', 2),
+    ('optimizer_step', 'optimizer_updates', 1),
+])
+def test_closing_instrumentation_error_keeps_completed_operation(
+    tmp_path, monkeypatch, operation, key, expected,
+):
+    config = toy_config()
+    config['budget']['learning_starts'] = 0
+    env = Images()
+    monkeypatch.setattr('atari_rl.training.make_env', lambda *_a, **_kw: (env, config['protocol'], None))
+    actual_stage = StageProfiler.stage
+
+    @contextmanager
+    def stage(self, name, **kwargs):
+        with actual_stage(self, name, **kwargs):
+            yield
+        if name == operation:
+            raise RuntimeError('test closing instrumentation failure')
+
+    monkeypatch.setattr(StageProfiler, 'stage', stage)
+    path = tmp_path / 'failed-run'
+    with pytest.raises(RuntimeError, match='test closing instrumentation failure'):
+        with Run(path, {'config': config}) as run:
+            train_reference(run, config, seeds_for(42), profile=ProfileOptions(warmup_rollouts=0))
+    manifest = json.loads((path / 'manifest.json').read_text())
+    windows = manifest['training']['counters']['windows']
+    for name in ('whole_training', 'steady_state'):
+        assert windows[name]['status'] == 'partial'
+        assert windows[name]['counts'][key] == expected
 
 
 def test_failed_setup_writes_partial_profile_without_masking_error(tmp_path, monkeypatch):

@@ -117,8 +117,8 @@ Evaluation counts only its own rollout and excludes loading and diagnostics.
   Reset actions do not count as policy decisions.
 - **Optimizer updates** count completed steps. Profiled replay samples count
   observed batch rows. Successful, unprofiled runs on pinned uniform
-  fixed-size replay derive samples from completed updates and realized batch
-  size. Failed unprofiled sampling counts are unavailable.
+  fixed-size one-step or n-step replay derive samples from completed updates
+  and realized batch size. Failed unprofiled sampling counts are unavailable.
 - Dense DQN has one **valid learning position** per sampled transition and
   no burn-in. A sequence learner would count valid loss positions after
   masking, once per position, and count burn-in separately. Neither is new

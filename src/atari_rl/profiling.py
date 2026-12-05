@@ -1,5 +1,5 @@
 """Bounded, opt-in wall-clock profiling for the pinned synchronous SB3 runner."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
@@ -310,16 +310,18 @@ def _install(model, profile, patches):
 
         patches.enter_context(patch.object(obj, name, wrapped))
 
-    def timed(obj, name, stage, *, device=False, only_role=None, after=None):
+    def timed(obj, name, stage, *, device=False, only_role=None, count=None, after=None):
         def call(fn, args, kwargs):
             if only_role is not None and role.get() != only_role:
                 return fn(*args, **kwargs)
             stage_name = stage() if callable(stage) else stage
-            if profile.measuring and stage_name is not None:
-                with profile.stage(stage_name, device_work=device):
-                    result = fn(*args, **kwargs)
-            else:
+            timing = (profile.stage(stage_name, device_work=device)
+                      if profile.measuring and stage_name is not None else nullcontext())
+            with timing:
                 result = fn(*args, **kwargs)
+                # Record completed work even if a closing timer or probe raises.
+                if count is not None:
+                    count(result)
             if after is not None:
                 after(result)
             return result
@@ -371,6 +373,8 @@ def _install(model, profile, patches):
 
     def sample_done(batch):
         increment("sampled_transitions", int(batch.actions.shape[0]))
+
+    def observe_batch(batch):
         if profile.resources is not None and profile.phase in WINDOWS:
             profile._probe(profile.resources.observe_batch, batch)
 
@@ -379,13 +383,13 @@ def _install(model, profile, patches):
     bind(model, "_sample_action", in_role("actor"))
     bind(model, "_on_step", in_role("on_step"))
     bind(model, "train", in_role("learner", stage="learner_update"))
-    timed(model.env, "step", "environment_step", after=step_done)
+    timed(model.env, "step", "environment_step", count=step_done)
     timed(model.policy, "obs_to_tensor", "actor_preprocess", device=True, only_role="actor")
-    timed(model.replay_buffer, "sample", "replay_sample", after=sample_done)
+    timed(model.replay_buffer, "sample", "replay_sample", count=sample_done, after=observe_batch)
     transfer = "host_to_device" if profile.device == "cuda" else "replay_to_tensor"
     timed(model.replay_buffer, "to_torch", transfer, device=True)
     timed(model.policy.optimizer, "step", "optimizer_step", device=True,
-          after=lambda _: increment("optimizer_updates"))
+          count=lambda _: increment("optimizer_updates"))
     for component, stage in (("features_extractor", "encoder"), ("q_net", "value_head")):
         timed(getattr(model.q_net, component), "forward",
               lambda s=stage: f"actor_{s}" if role.get() == "actor"

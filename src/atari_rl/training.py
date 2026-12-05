@@ -11,7 +11,7 @@ from time import perf_counter_ns
 from gymnasium.spaces import Box
 import numpy as np
 from stable_baselines3 import DQN
-from stable_baselines3.common.buffers import ReplayBuffer
+from stable_baselines3.common.buffers import NStepReplayBuffer, ReplayBuffer
 from stable_baselines3.common.logger import Logger, configure
 import torch
 
@@ -162,9 +162,12 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
         updates = tally.completed if tally is not None else 0
         sampled = sample_source = None
         if profiler is not None:
+            # A successful environment step can be observed before SB3 records
+            # its timesteps if the profiler fails on exit from that step.
+            decisions = max(decisions, profiler.counts["real_agent_decisions"])
             sampled = profiler.counts["sampled_transitions"]
             sample_source = "observed_replay_batch_rows"
-        elif learned and type(model.replay_buffer) is ReplayBuffer:
+        elif learned and type(model.replay_buffer) in (ReplayBuffer, NStepReplayBuffer):
             sampled = updates * model.batch_size
             sample_source = "derived_completed_updates_times_pinned_fixed_batch"
         start = dense_snapshot(decisions=0, lanes=lanes, frames=0 if after_frames is not None else None,

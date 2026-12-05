@@ -119,12 +119,15 @@ def counter_window(start, end, wall_ns, *, status="completed"):
 
 def counter_contract(windows, protocol, *, lanes, batch_size=None, train_freq=None, gradient_steps=None,
                      sample_source=None, optimizer_source=None):
+    cadence = None if gradient_steps is None else 'fixed' if gradient_steps >= 0 else 'match_collected_transitions'
+    effective_steps = gradient_steps if cadence == 'fixed' else train_freq * lanes if cadence is not None else None
     return dict(counter_schema_version=COUNTER_SCHEMA_VERSION, windows=windows, environment_count=lanes,
                 emulator_frames=dict(source="ale_lifetime_frame_number", includes_reset_work=True,
                                      protocol={key: protocol.get(key) for key in (
                                          "env_id", "frameskip", "repeat", "max_ale_frames", "noop_max", "fire_reset",
                                      )}),
                 learner=dict(batch_size=batch_size, train_freq_vector_steps=train_freq,
-                             gradient_steps_per_rollout=gradient_steps, sample_source=sample_source,
+                             gradient_steps_per_rollout=effective_steps, configured_gradient_steps=gradient_steps,
+                             gradient_steps_mode=cadence, sample_source=sample_source,
                              optimizer_source=optimizer_source, sequence_unroll=None, burn_in_length=None,
                              valid_position_unit="one_per_dense_row_or_unmasked_position_not_per_head"))
