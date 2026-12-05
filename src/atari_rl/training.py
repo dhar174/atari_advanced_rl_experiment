@@ -1,5 +1,5 @@
 """Run the original SB3 learner with an explicit smoke or historical-scale budget."""
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import json
 import math
 import os
@@ -18,6 +18,7 @@ from .config import resolve_dqn_image_preprocessing
 from .dropout import resolve_model_dropout
 from .model_widths import sb3_width_settings
 from .preprocessing import ATARI_CHW
+from .profiling import ProfileOptions, StageProfiler, instrument_dqn
 from .protocol import make_env
 from .vision import SB3AtariCNN_Final
 
@@ -109,7 +110,23 @@ def update_statistics(decisions: int, updates: int, batch_size: int) -> dict:
     }
 
 
-def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False):
+def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False,
+                    profile: ProfileOptions | None = None):
+    if profile is None:
+        return _train_reference(run, config, seeds, tensorboard)
+    profiler = StageProfiler(profile)
+    try:
+        _train_reference(run, config, seeds, tensorboard, profiler)
+    except BaseException as original:
+        try:
+            profiler.write(run, "interrupted" if isinstance(original, KeyboardInterrupt) else "failed")
+        except Exception as report_error:
+            original.add_note(f"could not write partial profile: {report_error}")
+        raise
+    profiler.write(run, "completed")
+
+
+def _train_reference(run, config, seeds, tensorboard, profiler=None):
     requested = config["budget"]["decisions"]
     run.phase("training", status="running", requested_decisions=requested, decisions=0,
               vector_steps=0, optimizer_updates=0, ale_frames=None)
@@ -132,15 +149,22 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
         else:
             logger = LossLogger(None, [])
         model.set_logger(logger)
-        model.learn(total_timesteps=requested)
+        if profiler is None:
+            model.learn(total_timesteps=requested)
+        else:
+            with instrument_dqn(model, profiler):
+                model.learn(total_timesteps=requested)
+            profiler.advance("finalization")
         if model.num_timesteps != requested or model._n_updates <= 0:
             raise RuntimeError("training did not reach the requested horizon with an optimizer update")
         if any(not p.isfinite().all().item() for net in (model.q_net, model.q_net_target) for p in net.parameters()):
             raise FloatingPointError("nonfinite checkpoint parameters")
         if tensorboard:
             # SB3 ordinarily dumps on episode boundaries, which short runs may never reach.
-            logger.dump(step=model.num_timesteps)
-        checkpoint = save_checkpoint(model, run.path / "checkpoint.zip")
+            with profiler.stage("logging") if profiler else nullcontext():
+                logger.dump(step=model.num_timesteps)
+        with profiler.stage("checkpoint_io") if profiler else nullcontext():
+            checkpoint = save_checkpoint(model, run.path / "checkpoint.zip")
     finally:
         try:
             frames = ale.getFrameNumber() - before
@@ -152,8 +176,11 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
                       last_loss=loss if loss is not None and math.isfinite(loss) else None,
                       **update_statistics(decisions, updates, config["dqn"]["batch_size"]))
         finally:
-            if logger is not None:
-                logger.close()
-            env.close()
+            try:
+                if logger is not None:
+                    with profiler.stage("logging") if profiler else nullcontext():
+                        logger.close()
+            finally:
+                env.close()
 
     run.phase("training", status="completed", checkpoint=checkpoint)
