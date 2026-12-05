@@ -99,12 +99,43 @@ def test_invalid_widths_fail_with_field_name(tmp_path, which, key, value):
 
 
 @pytest.mark.parametrize("which", ["native", "wrapper"])
+def test_python_widths_accept_integral_scalars_without_coercing_booleans(which):
+    kw = {field: np.int64(value) for field, value in SMALL.items()}
+    if which == "native":
+        model = AtariCNN_Final(**kw).eval()
+        encoder = model
+    else:
+        model = SB3AtariCNN_Final(Images.observation_space, **kw).eval()
+        encoder = model.cnn
+    assert encoder.proj_small.out_channels == 12
+    assert type(encoder.width_diagnostics()["d_model"]) is int
+    with torch.inference_mode():
+        assert model(torch.zeros(1, 4, 84, 84)).shape == (1, 20)
+    with pytest.raises(ValueError, match="num_heads.*positive integer"):
+        args = (Images.observation_space,) if which == "wrapper" else ()
+        type(model)(*args, **dict(kw, num_heads=np.bool_(True)))
+
+
+@pytest.mark.parametrize("which", ["native", "wrapper"])
 def test_active_recurrent_width_is_validated(which):
     with pytest.raises(ValueError, match="rnn_hidden_size.*positive integer"):
         if which == "native":
             AtariCNN_Final(**SMALL, use_rnn=True, rnn_hidden_size=False)
         else:
             SB3AtariCNN_Final(Images.observation_space, **SMALL, use_rnn=True, rnn_hidden_size=False)
+
+
+@pytest.mark.parametrize("section", ["top-level", "budget"])
+def test_width_configuration_rejects_wrong_table(tmp_path, section):
+    txt = CONFIG.read_text().replace("d_model = 512\n", "")
+    if section == "top-level":
+        txt = "d_model = 1024\n" + txt
+    else:
+        txt = txt.replace("[budget.smoke]", "[budget.smoke]\nd_model = 1024", 1)
+    path = tmp_path / "misplaced.toml"
+    path.write_text(txt)
+    with pytest.raises(ValueError, match=r"d_model belongs in \[model\]"):
+        load_config(path, "legacy", "smoke")
 
 
 class Images(gym.Env):
@@ -187,24 +218,31 @@ def use_synthetic_evaluation(monkeypatch, original):
     return predictions
 
 
-@pytest.mark.parametrize("case", ["new", "old_expanded", "bad_manifest", "old_disagree", "old_kwargs_disagree"])
+@pytest.mark.parametrize("case", [
+    "new", "old_expanded", "old_zero", "old_fraction", "old_integral",
+    "bad_manifest", "old_disagree", "old_kwargs_disagree", "new_zero",
+])
 def test_evaluation_widths_round_trip(tmp_path, monkeypatch, case):
     config = comparison_config()
     stored = comparison_config()
-    if case.startswith("old_"):
+    legacy = case.startswith("old_")
+    requested = {"old_zero": 0, "old_fraction": 12.5, "new_zero": 0}.get(case, 12)
+    config["model"]["d_model"] = requested
+    if legacy:
         stored["model"]["d_model"] = 20
     original = build_model(Images(), stored)
-    if case.startswith("old_"):
+    if legacy:
         # Historical SB3 saved the requested width even when its wrapper expanded the graph.
+        saved_width = {"old_kwargs_disagree": 8, "old_integral": np.int64(12)}.get(case, requested)
         original.policy_kwargs["features_extractor_kwargs"] = dict(
-            stored["model"], d_model=8 if case == "old_kwargs_disagree" else 12,
+            stored["model"], d_model=saved_width,
         )
     if case == "old_disagree":
         original.q_net_target.features_extractor.cnn.proj_small = torch.nn.Conv2d(48, 12, 1)
     checkpoint = save_checkpoint(original, tmp_path / "checkpoint.zip")
     training = {"status": "completed", "checkpoint": checkpoint}
-    if case in ("new", "bad_manifest"):
-        widths = dict(original.q_net.features_extractor.cnn.width_diagnostics(), requested_d_model=12)
+    if not legacy:
+        widths = dict(original.q_net.features_extractor.cnn.width_diagnostics(), requested_d_model=requested)
         if case == "bad_manifest":
             widths["group_norm"]["gn_small"]["groups"] = 2
         training["model_widths"] = widths
@@ -212,15 +250,15 @@ def test_evaluation_widths_round_trip(tmp_path, monkeypatch, case):
     predictions = use_synthetic_evaluation(monkeypatch, original)
 
     output = tmp_path / "evaluation.json"
-    if case in ("bad_manifest", "old_disagree", "old_kwargs_disagree"):
+    if case in ("bad_manifest", "old_disagree", "old_kwargs_disagree", "new_zero"):
         with pytest.raises(ValueError, match="widths"):
             evaluate_checkpoint(tmp_path, output, episodes=1, mode="deterministic")
         assert not predictions
         return
     receipt = evaluate_checkpoint(tmp_path, output, episodes=1, mode="deterministic")
     assert len(predictions) == 1
-    assert receipt["model_widths"]["requested_d_model"] == 12
-    assert receipt["model_widths"]["d_model"] == (20 if case == "old_expanded" else 12)
+    assert receipt["model_widths"]["requested_d_model"] == requested
+    assert receipt["model_widths"]["d_model"] == (20 if legacy else 12)
     assert receipt["model_widths"]["features_dim"] == 20
     assert receipt["model_widths"]["group_norm"]["gn_small"]["groups"] == 4
 

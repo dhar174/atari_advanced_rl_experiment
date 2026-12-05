@@ -96,10 +96,10 @@ multiplier calls retain their old meaning.
 `d_model` controls the visual and attention width, `ff_dim` the attention
 MLP width, and `features_dim` the output feature width. The native encoder's
 `rnn_hidden_size` is independent when recurrence is enabled. These widths
-and `num_heads` must be positive integers. Only `d_model` has to be
-divisible by `num_heads`. The native final projection and the SB3 output
-projection remain in place. SB3 no longer increases `d_model` when
-`features_dim` is larger.
+and `num_heads` must be positive integers and belong in `[model]` in TOML.
+Only `d_model` has to be divisible by `num_heads`. The native final projection
+and the SB3 output projection remain in place. SB3 no longer increases
+`d_model` when `features_dim` is larger.
 
 Each scale projection's GroupNorm uses the largest divisor of `d_model` up
 to four. For example, widths 3, 10, and 13 use 3, 2, and 1 groups. Stem and
@@ -111,9 +111,9 @@ reports restored dimensions under `model_widths`.
 Use the repository evaluator for older run archives whose SB3 wrapper
 silently expanded `d_model`. It restores the expanded graph only when both
 saved Q-networks prove that layout, reports the original
-`requested_d_model` separately, and does not change the archive. Use
-`DQN.load` normally for new checkpoints and for older checkpoints where
-the wrapper did not expand the width.
+`requested_d_model` separately even if new builds would reject that value,
+and does not change the archive. Use `DQN.load` normally for new checkpoints
+and for older checkpoints where the wrapper did not expand the width.
 
 ### Initialization profiles
 

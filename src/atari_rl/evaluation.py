@@ -232,14 +232,23 @@ def _load_checkpoint_with_widths(path: Path, manifest: dict) -> tuple[DQN, dict]
     training = manifest["training"]
     expected = sb3_width_settings(manifest["config"]["model"])
     requested, features = expected["d_model"], expected["features_dim"]
-    if any(type(width) is not int or width < 1 for width in (requested, features)) or expected["use_rnn"]:
-        raise ValueError("reference checkpoint model widths require positive d_model and features_dim and no recurrence")
+    if type(features) is not int or features < 1 or expected["use_rnn"]:
+        raise ValueError("reference checkpoint model widths require positive features_dim and no recurrence")
+
+    valid_request = type(requested) is int and requested > 0
+    comparable_request = type(requested) in (int, bool) or (
+        type(requested) is float and math.isfinite(requested)
+    )
+    legacy_candidate = "model_widths" not in training and comparable_request and requested < features
+    if not valid_request and not legacy_candidate:
+        raise ValueError("reference checkpoint model widths require a positive integer d_model")
 
     custom_objects = {"buffer_size": 1, "seed": None}
     realized = requested
-    if "model_widths" not in training and requested < features:
+    if legacy_candidate:
         # The old wrapper saved the requested kwargs even when it widened both
-        # graphs. Inspect the digest-checked ZIP before choosing a constructor.
+        # graphs or replaced a finite but invalid width. Inspect the digest-
+        # checked ZIP before choosing the strict constructor's effective width.
         data, params, _ = load_from_zip_file(path, device="cpu", custom_objects=custom_objects)
         policy = data["policy_kwargs"]
         kwargs = policy.get("features_extractor_kwargs", {})
@@ -247,7 +256,7 @@ def _load_checkpoint_with_widths(path: Path, manifest: dict) -> tuple[DQN, dict]
                 or json.dumps(sb3_width_settings(kwargs), sort_keys=True) != json.dumps(expected, sort_keys=True)):
             raise ValueError("checkpoint model widths do not match manifest model settings")
         state = params["policy"]
-        if not _width_projections_match(state, requested, features):
+        if not (valid_request and _width_projections_match(state, requested, features)):
             if features % min(4, features) or not _width_projections_match(state, features, features):
                 raise ValueError("checkpoint model widths disagree across projections or Q-networks")
             realized = features

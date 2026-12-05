@@ -556,7 +556,9 @@ class AtariCNN_Final(nn.Module):
         se_hidden_channels=None,
         init_profile=DEFAULT_INIT_PROFILE,
     ):
-        validate_model_widths(d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn)
+        d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
+            d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
+        )
         super().__init__()
         self.init_profile = validate_init_profile(init_profile)
         se_capacity = resolve_se_capacity(
@@ -854,7 +856,9 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         se_hidden_channels=None,
         init_profile=DEFAULT_INIT_PROFILE,
     ):
-        validate_model_widths(d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn)
+        d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
+            d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
+        )
 
         super().__init__(observation_space, features_dim)
 

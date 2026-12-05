@@ -50,7 +50,7 @@ def build_model(env, config: dict) -> DQN:
     )
 
 
-def reference_model_widths(model: DQN, requested_d_model: int) -> dict:
+def reference_model_widths(model: DQN, requested_d_model: int | float) -> dict:
     """Describe the realized encoder, requiring both Q-networks to agree."""
     online = model.q_net.features_extractor.cnn.width_diagnostics()
     target = model.q_net_target.features_extractor.cnn.width_diagnostics()
