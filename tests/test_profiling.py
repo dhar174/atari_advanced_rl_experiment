@@ -91,6 +91,7 @@ def test_stage_timer_synchronizes_before_clock_read_on_cuda():
 
 @pytest.mark.parametrize("args, message", [
     (["--profile-rollouts", "3"], "require --profile"),
+    (["--profile-operators"], "require --profile"),
     (["--profile", "--profile-rollouts", "0"], "positive integer"),
     (["--profile", "--profile-warmup-rollouts", "-1"], "nonnegative integer"),
     (["--profile-min-headroom-percent", "5"], "require --profile"),
@@ -420,3 +421,63 @@ def test_failed_setup_writes_partial_profile_without_masking_error(tmp_path, mon
     receipt = json.loads((path / "profile.json").read_text())
     assert manifest["status"] == manifest["training"]["profile"]["status"] == receipt["status"] == "failed"
     assert receipt["coverage"] == "empty" and receipt["phases"]["setup"]["wall_ns"] >= 0
+
+
+@pytest.mark.parametrize('warmup,expected_status', [(1, 'completed'), (99, 'not_measured')])
+def test_operator_profile_measures_only_first_eligible_cycle(tmp_path, monkeypatch, warmup, expected_status):
+    config = toy_config()
+    config['dqn']['gradient_steps'] = 1
+    env = Images()
+    monkeypatch.setattr('atari_rl.training.make_env', lambda *_a, **_kw: (env, config['protocol'], None))
+    path = tmp_path / 'operators'
+    with Run(path, {'config': config, 'source': {'git_sha': 'test'}}) as run:
+        train_reference(run, config, seeds_for(42), profile=ProfileOptions(warmup_rollouts=warmup, operators=True))
+        run.phase('evaluation', status='completed')
+        run.complete()
+    profile = json.loads((path / 'profile.json').read_text())
+    output = path / profile['operators']['path']
+    assert output.stat().st_size <= 2 * 1024 ** 2
+    assert profile['operators']['sha256'] == digest(output)
+    data = json.loads(output.read_text())
+    assert data['source'] == {'git_sha': 'test'} and data['run_id'] == 'operators'
+    assert data['interval']['status'] == profile['operators']['status'] == expected_status
+    if expected_status == 'not_measured':
+        assert data['trace'] is None and not profile['timing']['operator_instrumented']
+        return
+    assert profile['timing']['operator_instrumented']
+    assert data['interval']['phase'] == 'steady_state'
+    assert data['interval']['start_counts'] == dict(real_agent_decisions=4, vector_steps=4,
+                                                   optimizer_updates=1, sampled_transitions=2)
+    assert data['interval']['end_counts'] == dict(real_agent_decisions=6, vector_steps=6,
+                                                 optimizer_updates=2, sampled_transitions=4)
+    trace = data['trace']
+    assert len(trace['events']) <= 1000
+    stages = {row['stage'] for row in trace['attention']}
+    assert {'atari.stage.learner_encoder_online', 'atari.stage.learner_encoder_target'} <= stages
+    assert all(row['call']['need_weights'] is False for row in trace['attention'])
+    assert profile['phases']['steady_state']['rollouts'] == 2
+
+
+def test_failed_operator_publication_still_marks_execution_instrumented(tmp_path, monkeypatch):
+    from atari_rl.operators import OperatorRecorder
+
+    config = toy_config()
+    config['dqn']['gradient_steps'] = 1
+    env = Images()
+    monkeypatch.setattr('atari_rl.training.make_env', lambda *_a, **_kw: (env, config['protocol'], None))
+    close = OperatorRecorder.__exit__
+
+    def fail_after_stop(self, *args):
+        close(self, *args)
+        self.profiler = None
+        raise RuntimeError('test lost the collected operator trace')
+
+    monkeypatch.setattr(OperatorRecorder, '__exit__', fail_after_stop)
+    path = tmp_path / 'failed-operators'
+    with pytest.raises(RuntimeError, match='test lost the collected operator trace'):
+        with Run(path, {'config': config}) as run:
+            train_reference(run, config, seeds_for(42), profile=ProfileOptions(warmup_rollouts=0, operators=True))
+    profile = json.loads((path / 'profile.json').read_text())
+    data = json.loads((path / 'operators.json').read_text())
+    assert data['trace'] is None and data['interval']['status'] == 'failed'
+    assert profile['timing']['operator_instrumented']

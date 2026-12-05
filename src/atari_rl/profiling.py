@@ -14,6 +14,7 @@ import torch
 
 from .artifacts import atomic_json, digest
 from .counters import counter_window, dense_snapshot
+from .operators import OperatorRecorder, stage_annotation, write_operators
 from .resources import WINDOWS, ResourceTelemetry
 
 
@@ -39,8 +40,11 @@ class ProfileOptions:
     warmup_rollouts: int = 2
     rollouts: int = 6
     min_headroom_percent: float = 20.0
+    operators: bool = False
 
     def __post_init__(self):
+        if type(self.operators) is not bool:
+            raise ValueError("operator profiling option must be a boolean")
         if type(self.warmup_rollouts) is not int or self.warmup_rollouts < 0:
             raise ValueError("profile warm-up rollouts must be a nonnegative integer")
         if type(self.rollouts) is not int or self.rollouts < 1:
@@ -88,6 +92,9 @@ class StageProfiler:
         self.counter_frames = None
         self.counter_lanes = None
         self._cycle_open = False
+        self._operator_recorder = None
+        self._operator_interval = None
+        self._operator_device = None
         self._stack: list[int] = []
         self.advance("setup")
 
@@ -128,15 +135,36 @@ class StageProfiler:
             phase = "unmeasured_training"
         self.advance(phase)
         self._cycle_open = True
+        if self.options.operators and phase == "steady_state" and self._operator_recorder is None:
+            recorder = OperatorRecorder(self._operator_device, compile_enabled=False)
+            self._operator_recorder = recorder
+            self._operator_interval = dict(phase=phase, start_counts=self.counts.copy(), status="recording")
+            try:
+                recorder.__enter__()
+            except BaseException:
+                self._operator_interval.update(status="failed", reason="operator_trace_start_failed")
+                raise
         if self.resources is not None:
             self.resources.begin_cycle()
 
     def end_rollout(self, update_bearing: bool):
+        self.close_operator_interval()
         self._rollouts += 1
         self.update_rollouts += int(update_bearing)
         if self.resources is not None and self.phase in WINDOWS:
             self._probe(self.resources.capture, self.phase)
         self._cycle_open = False
+
+    def close_operator_interval(self, error=None):
+        recorder = self._operator_recorder
+        if recorder is None or not recorder.active:
+            return
+        self._operator_interval.update(end_counts=self.counts.copy(), status="incomplete" if error else "completed")
+        try:
+            recorder.__exit__(type(error) if error else None, error, error.__traceback__ if error else None)
+        except BaseException:
+            self._operator_interval["status"] = "failed"
+            raise
 
     def _probe(self, operation, *args):
         with self._span("memory_probe"):
@@ -181,7 +209,8 @@ class StageProfiler:
         self._stack.append(0)
         failure = None
         try:
-            yield
+            with stage_annotation(name):
+                yield
         except BaseException as operation_error:
             failure = operation_error
             raise
@@ -272,6 +301,17 @@ class StageProfiler:
             receipt["resources"] = self.resources.report()
         if "counters" in run.data["training"]:
             receipt["counters"] = run.data["training"]["counters"]
+        if self.options.operators:
+            interval = self._operator_interval or dict(status="not_measured", reason="no_eligible_steady_cycle")
+            recorded = self._operator_recorder is not None and self._operator_recorder.profiler is not None
+            trace = self._operator_recorder.report() if recorded else None
+            artifact = dict(schema_version=1, run_id=receipt["run_id"], source=receipt["source"],
+                            config=receipt["config"], interval=interval, trace=trace)
+            receipt["operators"] = write_operators(run.path / "operators.json", artifact, [trace] if trace else [])
+            receipt["operators"]["status"] = interval["status"]
+            receipt["timing"]["operator_instrumented"] = bool(
+                self._operator_recorder is not None and self._operator_recorder.started_trace
+            )
         atomic_json(path, receipt, replace=False)
         run.phase("training", profile={"path": path.name, "status": status, "sha256": digest(path)})
 
@@ -284,9 +324,16 @@ def instrument_dqn(model: dqn.DQN, profile: StageProfiler):
     try:
         with ExitStack() as patches:
             complete_cycle = _install(model, profile, patches)
-            yield
-            complete_cycle()
-            profile.finish()
+            try:
+                yield
+                complete_cycle()
+                profile.finish()
+            except BaseException as error:
+                try:
+                    profile.close_operator_interval(error)
+                except BaseException as close_error:
+                    error.add_note(f"could not close operator profile: {close_error}")
+                raise
     finally:
         _SB3_INSTRUMENTATION.release()
 
@@ -298,6 +345,12 @@ def _install(model, profile, patches):
         profile.resources.bind_model_device(model)
         device = profile.resources.backend.device
     profile.device = device.type
+    if profile.options.operators:
+        freq = model.train_freq.frequency
+        updates = model.gradient_steps if model.gradient_steps >= 0 else freq * model.n_envs
+        if model.n_envs != 1 or not 1 <= freq <= 4 or updates != 1 or not 1 <= model.batch_size <= 32:
+            raise ValueError("operator tracing requires one lane, up to four vector steps, one update and batch at most 32")
+        profile._operator_device = device
     profile.device_clock = stage_timer(device, clock=profile.clock)
     pending = None
 
