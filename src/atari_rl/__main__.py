@@ -52,6 +52,8 @@ def main():
     run.add_argument("--profile", action="store_true", help="write bounded wall-clock profile.json")
     run.add_argument("--profile-warmup-rollouts", type=int, help="update-bearing warm-up cycles (default 2)")
     run.add_argument("--profile-rollouts", type=int, help="maximum measured rollout/update cycles (default 6)")
+    run.add_argument("--profile-min-headroom-percent", type=float,
+                     help="reporting target for minimum free memory percentage (default 20)")
     evaluate = commands.add_parser("evaluate", help="evaluate a checkpoint from a completed training phase")
     evaluate.add_argument("--run-dir", type=Path, required=True)
     evaluate.add_argument("--output", type=Path, required=True)
@@ -61,9 +63,10 @@ def main():
     if args.command == "run":
         overrides = {field: value for field, value in (
             ("warmup_rollouts", args.profile_warmup_rollouts), ("rollouts", args.profile_rollouts),
+            ("min_headroom_percent", args.profile_min_headroom_percent),
         ) if value is not None}
         if overrides and not args.profile:
-            run.error("--profile-warmup-rollouts and --profile-rollouts require --profile")
+            run.error("profile options require --profile")
         try:
             args.profile_options = ProfileOptions(**overrides) if args.profile else None
         except ValueError as error:

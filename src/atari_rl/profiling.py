@@ -1,7 +1,7 @@
 """Bounded, opt-in wall-clock profiling for the pinned synchronous SB3 runner."""
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import wraps
 from math import ceil
 from threading import Lock
@@ -13,6 +13,7 @@ from stable_baselines3.dqn import dqn
 import torch
 
 from .artifacts import atomic_json, digest
+from .resources import WINDOWS, ResourceTelemetry
 
 
 STAGES = (
@@ -21,7 +22,7 @@ STAGES = (
     "learner_encoder_online", "learner_encoder_target", "learner_recurrence_online",
     "learner_recurrence_target", "learner_value_head_online", "learner_value_head_target",
     "quantile_target_build", "quantile_loss", "td_loss", "backward", "optimizer_step",
-    "target_update", "logging", "checkpoint_io",
+    "target_update", "logging", "checkpoint_io", "memory_probe",
 )
 INACTIVE = frozenset({
     "actor_memory", "learner_recurrence_online", "learner_recurrence_target",
@@ -36,12 +37,15 @@ _SB3_INSTRUMENTATION = Lock()
 class ProfileOptions:
     warmup_rollouts: int = 2
     rollouts: int = 6
+    min_headroom_percent: float = 20.0
 
     def __post_init__(self):
         if type(self.warmup_rollouts) is not int or self.warmup_rollouts < 0:
             raise ValueError("profile warm-up rollouts must be a nonnegative integer")
         if type(self.rollouts) is not int or self.rollouts < 1:
             raise ValueError("profile rollouts must be a positive integer")
+        if type(self.min_headroom_percent) not in (int, float) or not 0 <= self.min_headroom_percent <= 100:
+            raise ValueError("profile headroom target must be a finite percentage in [0, 100]")
 
 
 def stage_timer(device, *, clock=perf_counter_ns, synchronize=torch.cuda.synchronize):
@@ -71,8 +75,9 @@ class _Samples:
 class StageProfiler:
     """Collect nested spans in bounded windows, separately from counters."""
 
-    def __init__(self, options: ProfileOptions, *, clock=perf_counter_ns):
+    def __init__(self, options: ProfileOptions, *, clock=perf_counter_ns, resources: ResourceTelemetry | None = None):
         self.options = options
+        self.resources = resources
         self.clock = self.device_clock = clock
         self.device = "cpu"
         self.phases = {}
@@ -89,13 +94,20 @@ class StageProfiler:
     def advance(self, phase: str):
         if phase == self.phase:
             return
-        now = self.clock()
-        self.finish(now)
+        if self.resources is not None:
+            self.finish()
+            now = self.clock()
+        else:
+            now = self.clock()
+            self.finish(now)
         self.phase = phase
         self._start = now
         self._initial = self.counts.copy()
         self._rollouts = 0
         self._samples: dict[str, _Samples] = {}
+        self._probe_calls = self._probe_ns = 0
+        if self.resources is not None:
+            self._probe(self.resources.start_phase, phase)
 
     def begin_rollout(self, update_bearing: bool):
         # Boundaries precede collection. The prior cycle's learner work has
@@ -110,14 +122,51 @@ class StageProfiler:
         else:
             phase = "unmeasured_training"
         self.advance(phase)
+        if self.resources is not None:
+            self.resources.begin_cycle()
 
     def end_rollout(self, update_bearing: bool):
         self._rollouts += 1
         self.update_rollouts += int(update_bearing)
+        if self.resources is not None and self.phase in WINDOWS:
+            self._probe(self.resources.capture, self.phase)
+
+    def _probe(self, operation, *args):
+        with self._span("memory_probe"):
+            operation(*args)
+
+    def capture_memory(self, name, boundary):
+        if self.resources is not None:
+            self._probe(self.resources.capture, self.phase, name, boundary)
+
+    def capture_storage(self, model, point):
+        if self.resources is not None:
+            self._probe(self.resources.with_model, model, point)
 
     @contextmanager
     def stage(self, name: str, *, device_work: bool = False):
-        if not self.measuring:
+        observed = self.resources is not None and self.resources.first_stage(self.phase, name)
+        if observed:
+            self.capture_memory(name, "before")
+        failure = None
+        try:
+            with self._span(name, device_work=device_work):
+                yield
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            if observed:
+                try:
+                    self.capture_memory(name, "after")
+                except BaseException as probe_error:
+                    if failure is None:
+                        raise
+                    failure.add_note(f"could not read memory after {name}: {probe_error}")
+
+    @contextmanager
+    def _span(self, name: str, *, device_work: bool = False):
+        if not self.measuring and name != "memory_probe":
             yield
             return
         timer = self.device_clock if device_work else self.clock
@@ -140,20 +189,30 @@ class StageProfiler:
             else:
                 if self._stack:
                     self._stack[-1] += elapsed
-                entry = self._samples.setdefault(name, _Samples())
-                entry.durations.append(elapsed)
-                entry.exclusive += elapsed - children
+                if name == "memory_probe":
+                    self._probe_calls += 1
+                    self._probe_ns += elapsed
+                else:
+                    entry = self._samples.setdefault(name, _Samples())
+                    entry.durations.append(elapsed)
+                    entry.exclusive += elapsed - children
 
     def finish(self, now=None):
         if self.phase is None:
             return
         if self._stack:
             raise RuntimeError("cannot close a profiling window with active spans")
+        if self.resources is not None:
+            self._probe(self.resources.end_phase, self.phase)
         duration = (self.clock() if now is None else now) - self._start
         counts = {key: self.counts[key] - self._initial[key] for key in COUNTERS}
         stages = {}
         for name in STAGES:
-            if name in self._samples:
+            if name == "memory_probe" and self._probe_calls:
+                stages[name] = dict(status="measured", calls=self._probe_calls, total_ns=self._probe_ns,
+                                    exclusive_ns=self._probe_ns, mean_ns=self._probe_ns / self._probe_calls,
+                                    p50_ns=None, p95_ns=None)
+            elif name in self._samples:
                 stages[name] = self._samples[name].summary()
             else:
                 if name in INACTIVE or (name == "host_to_device" and self.device == "cpu"):
@@ -177,16 +236,20 @@ class StageProfiler:
         self.finish()
         measured = self.phases.get("steady_state", {}).get("rollouts", 0)
         path = run.path / "profile.json"
-        atomic_json(path, {
+        receipt = {
             "schema_version": 1, "run_id": run.data["run_id"], "source": run.data.get("source"),
             "runtime": run.data.get("runtime"), "config": run.data["config"], "status": status,
-            "device": self.device, "requested": asdict(self.options), "measured_rollouts": measured,
+            "device": self.device, "requested": {"warmup_rollouts": self.options.warmup_rollouts,
+                                                "rollouts": self.options.rollouts}, "measured_rollouts": measured,
             "coverage": ("complete" if measured == self.options.rollouts
                          else "shortened" if measured else "empty"),
             "timing": {"clock": "perf_counter_ns", "percentiles": "nearest_rank",
                        "device_sync": self.device == "cuda", "evaluation_included": False},
             "phases": self.phases,
-        }, replace=False)
+        }
+        if self.resources is not None:
+            receipt["resources"] = self.resources.report()
+        atomic_json(path, receipt, replace=False)
         run.phase("training", profile={"path": path.name, "status": status, "sha256": digest(path)})
 
 
@@ -209,6 +272,8 @@ def _install(model, profile, patches):
     role = ContextVar("sb3_profiling_role", default=None)
     profile.device = torch.device(model.device).type
     profile.device_clock = stage_timer(model.device, clock=profile.clock)
+    if profile.resources is not None:
+        profile.resources.backend.set_device(model.device)
     pending = None
 
     def bind(obj, name, wrapper):
@@ -279,6 +344,11 @@ def _install(model, profile, patches):
         increment("vector_steps")
         increment("real_agent_decisions", model.env.num_envs)
 
+    def sample_done(batch):
+        increment("sampled_transitions", int(batch.actions.shape[0]))
+        if profile.resources is not None and profile.phase in WINDOWS:
+            profile._probe(profile.resources.observe_batch, batch)
+
     bind(model, "_setup_learn", setup)
     bind(model, "collect_rollouts", rollout)
     bind(model, "_sample_action", in_role("actor"))
@@ -286,8 +356,7 @@ def _install(model, profile, patches):
     bind(model, "train", in_role("learner", stage="learner_update"))
     timed(model.env, "step", "environment_step", after=step_done)
     timed(model.policy, "obs_to_tensor", "actor_preprocess", device=True, only_role="actor")
-    timed(model.replay_buffer, "sample", "replay_sample",
-          after=lambda batch: increment("sampled_transitions", int(batch.actions.shape[0])))
+    timed(model.replay_buffer, "sample", "replay_sample", after=sample_done)
     transfer = "host_to_device" if profile.device == "cuda" else "replay_to_tensor"
     timed(model.replay_buffer, "to_torch", transfer, device=True)
     timed(model.policy.optimizer, "step", "optimizer_step", device=True,

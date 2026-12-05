@@ -69,6 +69,33 @@ autoreset work. The report is a measured CPU diagnostic, not a throughput
 comparison or an operator trace. Use longer, repeatable windows before
 making optimization decisions. Profiling is off by default.
 
+#### Read the resource summary
+
+The same `--profile` run measures memory. The `resources` section of
+`profile.json` reports online and target model storage, initialized optimizer
+storage, replay backing arrays, and the largest materialized replay sample
+observed in the profiled windows. Replay capacity is in **transitions**.
+Physical slots and sampleable transitions are separate for SB3's shared
+observation layout. Array and tensor backing bytes describe storage, not
+resident RAM or hypothetical attention allocations.
+
+Process RSS samples come from Linux procfs. Each window reports its sampled
+maximum, while the kernel high-water mark is labeled as process-lifetime.
+Before/after readings for the first occurrence of each measured stage per
+rollout are snapshots, not attribution of a transient peak to that operation.
+Probe time is reported separately as `memory_probe`. Its aggregate has no
+latency percentiles and the phase wall interval still includes it.
+
+The pinned runner is CPU-only. For an actual CUDA model, the sampler reports
+allocator and driver readings for that device and resets allocator peaks
+once per profiling warm-up or steady-state window, not at nested stages.
+The minimum observed steady-state headroom is reported separately for host
+available RAM, each readable finite cgroup v2 budget, and CUDA driver memory
+where applicable. Host-wide free memory alone is not a process guarantee.
+`--profile-min-headroom-percent` sets the reporting target and defaults to
+20. It does not stop training or change the batch size. Unmeasured or
+inapplicable storage is not counted as zero.
+
 ### Atari image normalization
 
 Environment observations and replay images are CHW `uint8` pixels in `[0, 255]`. The visual encoder receives `float32` pixels in `[0, 1]`, with no change to channel, batch, or time layout.

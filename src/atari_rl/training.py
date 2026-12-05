@@ -20,6 +20,7 @@ from .model_widths import sb3_width_settings
 from .preprocessing import ATARI_CHW
 from .profiling import ProfileOptions, StageProfiler, instrument_dqn
 from .protocol import make_env
+from .resources import ResourceTelemetry
 from .vision import SB3AtariCNN_Final
 
 
@@ -114,7 +115,7 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
                     profile: ProfileOptions | None = None):
     if profile is None:
         return _train_reference(run, config, seeds, tensorboard)
-    profiler = StageProfiler(profile)
+    profiler = StageProfiler(profile, resources=ResourceTelemetry(profile.min_headroom_percent))
     try:
         _train_reference(run, config, seeds, tensorboard, profiler)
     except BaseException as original:
@@ -137,7 +138,12 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
     model = logger = None
     try:
         run.phase("training", protocol=effective)
+        if profiler is not None:
+            profiler.capture_memory("model_construction", "before")
         model = build_model(env, config)
+        if profiler is not None:
+            profiler.capture_storage(model, "initial")
+            profiler.capture_memory("model_construction", "after")
         run.phase("training", model_widths=reference_model_widths(
             model, sb3_width_settings(config["model"])["d_model"],
         ))
@@ -155,6 +161,7 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
             with instrument_dqn(model, profiler):
                 model.learn(total_timesteps=requested)
             profiler.advance("finalization")
+            profiler.capture_storage(model, "final")
         if model.num_timesteps != requested or model._n_updates <= 0:
             raise RuntimeError("training did not reach the requested horizon with an optimizer update")
         if any(not p.isfinite().all().item() for net in (model.q_net, model.q_net_target) for p in net.parameters()):
