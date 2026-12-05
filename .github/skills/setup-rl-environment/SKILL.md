@@ -9,6 +9,13 @@ license: MIT
 
 # Set Up RL Environment
 
+## Repository use
+
+Follow [the repository-wide agent instructions](../../../AGENTS.md). Set up this
+repo with the [pinned Python version and dependency lock](../../../README.md#run-the-assault-reference).
+The conda, pip, and stock SB3 smoke examples below are generic environment
+examples. They do not replace the locked setup or validate the custom agent.
+
 ## Overview
 
 Bootstrap a fully functional RL development environment for training Atari agents with PyTorch and Stable-Baselines3. This skill covers everything from Python environment creation through dependency installation, ROM acquisition, and validation.

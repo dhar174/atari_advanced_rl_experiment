@@ -9,6 +9,13 @@ license: MIT
 
 # Visualize RL Training
 
+## Repository use
+
+Follow [the repository-wide agent instructions](../../../AGENTS.md). Label each
+plot with the actual configuration and protocol it represents. The generic SB3
+examples below are diagnostic references. A stock model or a plot of a reduced
+run is not evidence that the full design works.
+
 ## Overview
 
 Monitor and analyze RL training progress with TensorBoard (real-time) and matplotlib (publication-quality post-hoc plots). This skill covers the standard SB3 TensorBoard metrics, custom metric logging, multi-run comparison, and figure export.

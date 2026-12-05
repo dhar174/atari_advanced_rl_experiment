@@ -9,13 +9,21 @@ license: MIT
 
 # Train Atari Agent
 
+## Repository use
+
+Follow [the repository-wide agent instructions](../../../AGENTS.md). For
+feedforward reference work, use the [pinned Assault runner](../../../README.md#run-the-assault-reference).
+Preserve and repair the original design's custom components and modes. The stock
+Breakout DQN and PPO recipes below are generic comparisons. Their training and
+resume behavior does not certify the repository's feedforward or recurrent paths.
+
 ## Overview
 
 Run a complete, reproducible Atari agent training session with Stable-Baselines3. This skill covers environment setup, algorithm configuration, callback wiring, training execution, and post-training model persistence.
 
 ---
 
-## Quick Start (5 minutes to first training run)
+## Generic SB3 Quick Start
 
 ```bash
 # Install dependencies (see setup-rl-environment skill)
@@ -44,10 +52,10 @@ tensorboard --logdir ./tb_logs/   # monitor in browser
 
 ---
 
-## Full Training Script with Callbacks
+## Generic SB3 Training Script with Callbacks
 
 ```python
-"""train.py — production-grade Atari training."""
+"""train.py — stock SB3 Atari training example."""
 import random
 from pathlib import Path
 

@@ -23,8 +23,9 @@ You are a Stable-Baselines3 and OpenAI Gymnasium expert. You design correct, rep
 
 ## Experimental Design Guardrails
 
+- Follow [the repository-wide agent instructions](../../AGENTS.md). Repair and test dormant or broken modes as well as active ones.
 - Respect the repository's experimental research setup when configuring wrappers, callbacks, and algorithms.
-- Do not collapse a custom or theory-driven pipeline into a simpler baseline unless explicitly asked.
+- Stock SB3 snippets below are generic examples. Use simpler baselines only as labeled comparisons, never as replacements for the custom pipeline or as its acceptance evidence.
 - Prioritize preserving the intended experiment design, even when a more standard SB3 setup would be simpler.
 - Optimize for correctness and reproducibility without erasing architectural choices that are part of the research question.
 

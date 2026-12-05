@@ -9,6 +9,14 @@ license: MIT
 
 # Evaluate RL Agent
 
+## Repository use
+
+Follow [the repository-wide agent instructions](../../../AGENTS.md). Evaluate a
+reference checkpoint through the [repo's independent evaluator](../../../README.md#run-the-assault-reference)
+with its declared protocol. The stock SB3 and other-game examples below are
+diagnostics or comparisons. They do not establish that the existing design or a
+dormant mode works.
+
 ## Overview
 
 Systematically evaluate a trained Stable-Baselines3 agent on an Atari (or any Gymnasium) environment. This skill covers standard evaluation protocols, human-normalized score computation, video recording, checkpoint comparison, and saving a structured results report.

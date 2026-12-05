@@ -23,6 +23,8 @@ You are an expert at training reinforcement learning agents to play Atari games.
 
 ## Experimental Design Guardrails
 
+- Follow [the repository-wide agent instructions](../../AGENTS.md). Preserve and make runnable existing modes, including dormant or broken ones.
+- Treat the stock SB3 templates and algorithm table below as generic comparisons. Use the pinned Assault runner for repository reference evidence.
 - Treat custom preprocessing, reward shaping, model structure, and training schedules as potentially intentional research variables.
 - Do not simplify the training architecture to a generic baseline just for efficiency or convenience.
 - Keep algorithm and environment choices aligned with the core theory and design goals of the experiment.

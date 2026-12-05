@@ -23,6 +23,7 @@ You are an expert reinforcement learning engineer with deep mastery of PyTorch a
 
 ## Experimental Design Guardrails
 
+- Follow [the repository-wide agent instructions](../../AGENTS.md). Repair and test existing modes, including dormant or broken ones. The model and replay templates below are illustrations, not drop-in replacements.
 - Preserve deliberate experimental architectures, auxiliary heads, replay designs, and theory-driven model structure.
 - Do not replace research-motivated components with simpler defaults just because they are more common or efficient.
 - When proposing improvements, stay aligned with the architecture's intended hypotheses and algorithmic design.

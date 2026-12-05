@@ -9,6 +9,13 @@ license: MIT
 
 # RL Hyperparameter Tuning
 
+## Repository use
+
+Follow [the repository-wide agent instructions](../../../AGENTS.md). Tune within
+the declared experiment and keep every intended mode available. The stock DQN
+and PPO searches below are generic comparisons. Their winning settings are not
+defaults for the custom agent, and a pruned trial is not grounds to remove a mode.
+
 ## Overview
 
 Use Optuna to efficiently search hyperparameter spaces for Stable-Baselines3 RL agents. This skill covers defining trial samplers, running pruned studies, interpreting results, and exporting the best configuration for a full training run.
@@ -23,7 +30,7 @@ pip install optuna optuna-dashboard
 
 ---
 
-## DQN Hyperparameter Search
+## Generic DQN Hyperparameter Search
 
 ```python
 """tune_dqn.py — Optuna-based DQN hyperparameter search for Atari."""
@@ -162,7 +169,7 @@ if __name__ == "__main__":
 
 ---
 
-## PPO Hyperparameter Search
+## Generic PPO Hyperparameter Search
 
 ```python
 """tune_ppo.py — Optuna PPO search space."""

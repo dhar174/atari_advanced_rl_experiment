@@ -23,7 +23,7 @@ You are an expert at diagnosing and fixing reinforcement learning training failu
 ## Experimental Design Guardrails
 
 - Debug within the intent of the experimental architecture rather than normalising everything to a standard template.
-- Preserve unusual components and repair dormant or broken modes. See the [feature preservation rule](../../README.md#feature-preservation).
+- Follow [the repository-wide agent instructions](../../AGENTS.md). Preserve unusual components and repair dormant or broken modes.
 - Prefer fixes that preserve the current research hypothesis, reward design, and architectural structure.
 - Isolate a component in a labeled diagnostic run when helpful. If a fix cannot yet preserve the full design, report the blocker instead of treating a simplified configuration as the fix.
 
