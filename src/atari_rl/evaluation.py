@@ -13,6 +13,7 @@ import torch
 from .artifacts import atomic_json, checkpoint_for, module_identity, now, runtime_identity
 from .config import resolve_dqn_image_preprocessing
 from .coordinates import CoordinateEncoding, describe_coordinate_encoding, resolve_model_coordinates
+from .init_profiles import LEGACY_INIT_PROVENANCE, model_init_profile
 from .protocol import make_env
 from .se_capacity import SECapacity, resolve_model_se_capacity
 from .training import seed_process, validate_dqn_image_space
@@ -197,6 +198,19 @@ def checkpoint_se_capacity(model: DQN, config: dict) -> SECapacity:
     return expected
 
 
+def checkpoint_initialization_profile(model: DQN, config: dict) -> str:
+    expected = model_init_profile(config["model"], missing=LEGACY_INIT_PROVENANCE)
+    saved = model_init_profile(model.policy_kwargs.get("features_extractor_kwargs", {}),
+                               missing=LEGACY_INIT_PROVENANCE)
+    if expected != saved:
+        raise ValueError("checkpoint initialization profile does not match its manifest")
+    if saved != LEGACY_INIT_PROVENANCE and any(
+        net.features_extractor.cnn.init_profile != saved for net in (model.q_net, model.q_net_target)
+    ):
+        raise ValueError("restored network initialization profile does not match its checkpoint")
+    return saved
+
+
 def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str) -> dict:
     if output.exists():
         raise FileExistsError(output)
@@ -228,6 +242,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         record["image_preprocessing"] = preprocessing
         record["coordinate_encoding"] = checkpoint_coordinate_encoding(model, manifest["config"])
         record["se_capacity"] = checkpoint_se_capacity(model, manifest["config"])
+        record["initialization"] = {"profile": checkpoint_initialization_profile(model, manifest["config"])}
         seed_process(seeds, "eval")
         model.action_space.seed(seeds["eval_policy_action"])
         env, effective, _ = make_env(manifest["config"]["protocol"], training=False, env_seed=seeds["eval_env"],
