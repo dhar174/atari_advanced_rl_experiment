@@ -4,6 +4,7 @@ from pathlib import Path
 import tomllib
 
 from .coordinates import resolve_model_coordinates
+from .dropout import DROPOUT_MODEL_KEYS, resolve_model_dropout
 from .init_profiles import model_init_profile
 from .model_widths import MODEL_WIDTH_KEYS, sb3_width_settings, validate_model_widths
 from .se_capacity import DEFAULT_SE_MODE, SE_MODEL_KEYS, resolve_model_se_capacity
@@ -50,7 +51,7 @@ def resolve_dqn_image_preprocessing(settings: dict | None) -> dict[str, str]:
     return expected
 
 
-MODEL_ONLY_KEYS = SE_MODEL_KEYS | MODEL_WIDTH_KEYS | {"init_profile"}
+MODEL_ONLY_KEYS = SE_MODEL_KEYS | MODEL_WIDTH_KEYS | DROPOUT_MODEL_KEYS | {"init_profile"}
 
 
 def _validate_model_placement(value: object, path: tuple[str, ...] = ()) -> None:
@@ -102,5 +103,6 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
         "protocol": spec, "budget": values, "model": model, "dqn": data["dqn"],
         "coordinate_encoding": coordinate_encoding,
         "se_capacity": se_capacity,
+        "dropout": resolve_model_dropout(model),
         "image_preprocessing": resolve_dqn_image_preprocessing(data.get("image_preprocessing")),
     }

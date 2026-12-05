@@ -14,6 +14,10 @@ from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from .coordinates import (
     DEFAULT_COORD_MODE, DEFAULT_COORD_NORMALIZE, DEFAULT_COORD_NUM_FREQ, describe_coordinate_encoding,
 )
+from .dropout import (
+    DEFAULT_P_DROPOUT, DEFAULT_RESIDUAL_DROPOUT, DEFAULT_SPATIAL_DROPOUT,
+    resolve_attention_dropout, resolve_coord_mlp_dropout, resolve_model_dropout,
+)
 from .init_profiles import DEFAULT_INIT_PROFILE, NEAR_IDENTITY_INIT_PROFILE, validate_init_profile
 from .initialization import InitializationPlan, Rule, claim_attention, claim_embedding, tensor_statistics
 from .model_widths import (
@@ -50,9 +54,12 @@ class CoordConv2d(nn.Module):
         mode=DEFAULT_COORD_MODE,
         num_freq=DEFAULT_COORD_NUM_FREQ,
         normalize=DEFAULT_COORD_NORMALIZE,
+        *,
+        coord_mlp_dropout=None,
     ):
         super().__init__()
         settings = describe_coordinate_encoding(mode, num_freq, normalize)
+        coord_dropout = resolve_coord_mlp_dropout(mode, coord_mlp_dropout)
         self.position_channels = settings["position_channels"]
 
         self.conv = nn.Conv2d(
@@ -71,15 +78,15 @@ class CoordConv2d(nn.Module):
                 nn.Linear(2, 64),
                 nn.SiLU(),
                 nn.LayerNorm(64),  # Added LayerNorm
-                nn.Dropout(p=0.1),  # Added Dropout
+                nn.Dropout(p=coord_dropout[0]),
                 nn.Linear(64, 128),
                 nn.SiLU(),
                 nn.LayerNorm(128),  # Added LayerNorm
-                nn.Dropout(p=0.2),  # Added Dropout
+                nn.Dropout(p=coord_dropout[1]),
                 nn.Linear(128, 64),
                 nn.SiLU(),
                 nn.LayerNorm(64),  # Added LayerNorm
-                nn.Dropout(p=0.1),  # Added Dropout
+                nn.Dropout(p=coord_dropout[2]),
                 nn.Linear(64, 16),
             )
             self.residual_mlp = nn.Sequential(
@@ -276,7 +283,7 @@ class ResidualGatedBlock(nn.Module):
         groups=1,
         channel_multiplier=HISTORICAL_SE_MULTIPLIER,
         max_groups_gn=4,   # Now you can tune this
-        dropout_prob=0.1,
+        dropout_prob=DEFAULT_RESIDUAL_DROPOUT,
         *,
         se_hidden_channels=None,
     ):
@@ -339,14 +346,18 @@ class SimpleAttentionBlock(nn.Module):
         d_model: int = 128,
         num_heads: int = 4,
         ff_dim: int = 512,
-        p_dropout: float = 0.1,
+        p_dropout: float = DEFAULT_P_DROPOUT,
         record_attention: bool = False,
+        *,
+        attention_dropout=None,
+        attention_mlp_dropout=None,
     ):
         super().__init__()
         self.record_attention = record_attention
+        attention, mlp = resolve_attention_dropout(p_dropout, attention_dropout, attention_mlp_dropout)
 
         # Use standard PyTorch MultiheadAttention instead of xformers
-        self.mha = nn.MultiheadAttention(embed_dim=d_model, num_heads=num_heads, dropout=p_dropout, batch_first=True)
+        self.mha = nn.MultiheadAttention(embed_dim=d_model, num_heads=num_heads, dropout=attention, batch_first=True)
 
         self.attention_maps: list[torch.Tensor] = []
 
@@ -354,7 +365,7 @@ class SimpleAttentionBlock(nn.Module):
         self.ff = nn.Sequential(
             nn.Linear(d_model, ff_dim),
             nn.SiLU(),
-            nn.Dropout(p_dropout),
+            nn.Dropout(mlp),
             nn.Linear(ff_dim, d_model),
         )
         self.norm1 = nn.LayerNorm(d_model)
@@ -423,14 +434,16 @@ class SimpleAttentionBlock(nn.Module):
 
 
 class MultiScaleAttentionBlock(nn.Module):
-    def __init__(self, d_model=128, num_heads=4, ff_dim=512, p_dropout=0.1):
+    def __init__(self, d_model=128, num_heads=4, ff_dim=512, p_dropout=DEFAULT_P_DROPOUT, *,
+                 attention_dropout=None, attention_mlp_dropout=None):
         super().__init__()
+        dropout = dict(attention_dropout=attention_dropout, attention_mlp_dropout=attention_mlp_dropout)
         # Attention for small-scale features
-        self.attn_small = SimpleAttentionBlock(d_model, num_heads, ff_dim, p_dropout)
+        self.attn_small = SimpleAttentionBlock(d_model, num_heads, ff_dim, p_dropout, **dropout)
         # Attention for medium-scale features
-        self.attn_medium = SimpleAttentionBlock(d_model, num_heads, ff_dim, p_dropout)
+        self.attn_medium = SimpleAttentionBlock(d_model, num_heads, ff_dim, p_dropout, **dropout)
         # Attention for large-scale features
-        self.attn_large = SimpleAttentionBlock(d_model, num_heads, ff_dim, p_dropout)
+        self.attn_large = SimpleAttentionBlock(d_model, num_heads, ff_dim, p_dropout, **dropout)
 
         # Final linear layer to fuse the outputs from all three scales
         self.final_linear = nn.Linear(3 * d_model, d_model)
@@ -541,7 +554,7 @@ class AtariCNN_Final(nn.Module):
         d_model=1024,
         num_heads=4,
         ff_dim=512,
-        p_dropout=0.1,
+        p_dropout=DEFAULT_P_DROPOUT,
         use_rnn=False,
         rnn_type="LSTM",  # could be GRU
         rnn_hidden_size=512,
@@ -555,11 +568,21 @@ class AtariCNN_Final(nn.Module):
         se_reduction_ratio=None,
         se_hidden_channels=None,
         init_profile=DEFAULT_INIT_PROFILE,
+        spatial_dropout=DEFAULT_SPATIAL_DROPOUT,
+        residual_dropout=DEFAULT_RESIDUAL_DROPOUT,
+        attention_dropout=None,
+        attention_mlp_dropout=None,
+        coord_mlp_dropout=None,
     ):
         d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
             d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
         )
         super().__init__()
+        dropout = resolve_model_dropout(dict(
+            p_dropout=p_dropout, spatial_dropout=spatial_dropout, residual_dropout=residual_dropout,
+            attention_dropout=attention_dropout, attention_mlp_dropout=attention_mlp_dropout,
+            coord_mode=coord_mode, coord_mlp_dropout=coord_mlp_dropout,
+        ))
         self.init_profile = validate_init_profile(init_profile)
         se_capacity = resolve_se_capacity(
             se_mode=se_mode, se_reduction_ratio=se_reduction_ratio,
@@ -574,21 +597,22 @@ class AtariCNN_Final(nn.Module):
         self.coord_conv = CoordConv2d(
             n_input_channels, initial_channels, kernel_size=8, stride=4, padding=0,
             mode=coord_mode, num_freq=coord_num_freq, normalize=coord_normalize,
+            coord_mlp_dropout=dropout["coord_mlp_dropout"],
         )
         self.gn_initial = nn.GroupNorm(num_groups=4, num_channels=initial_channels)
-        self.dropout2d = nn.Dropout2d(p=p_dropout)  # Apply Dropout2d here
+        self.dropout2d = nn.Dropout2d(p=dropout["spatial_dropout"])
         # Residual blocks
         self.block1 = ResidualGatedBlock(
             initial_channels, initial_channels, stride=1, groups=1, max_groups_gn=4,
-            se_hidden_channels=hidden1,
+            dropout_prob=dropout["residual_dropout"], se_hidden_channels=hidden1,
         )
         self.block2 = ResidualGatedBlock(
             initial_channels, block2_channels, stride=2, groups=1, max_groups_gn=4,
-            se_hidden_channels=hidden2,
+            dropout_prob=dropout["residual_dropout"], se_hidden_channels=hidden2,
         )
         self.block3 = ResidualGatedBlock(
             block2_channels, block3_channels, stride=1, groups=1, max_groups_gn=4,
-            se_hidden_channels=hidden3,
+            dropout_prob=dropout["residual_dropout"], se_hidden_channels=hidden3,
         )
         num_groups = scale_group_count(d_model)
         self.gn_small  = nn.GroupNorm(num_groups, d_model)
@@ -606,7 +630,9 @@ class AtariCNN_Final(nn.Module):
 
         # Multi-scale Attention Block
         self.attention_block = MultiScaleAttentionBlock(
-            d_model=d_model, num_heads=num_heads, ff_dim=ff_dim, p_dropout=p_dropout
+            d_model=d_model, num_heads=num_heads, ff_dim=ff_dim,
+            attention_dropout=dropout["attention_dropout"],
+            attention_mlp_dropout=dropout["attention_mlp_dropout"],
         )
 
         # Optional RNN
@@ -650,6 +676,29 @@ class AtariCNN_Final(nn.Module):
 
     def _initialize_weights(self):
         initialize_vision(self, self.init_profile)
+
+    def dropout_diagnostics(self) -> dict:
+        """Report actual probabilities, checking each scale and residual stage."""
+        def shared(name, probabilities):
+            first, *rest = probabilities
+            if any(p != first for p in rest):
+                raise ValueError(f"{name} settings disagree across layers")
+            return first
+
+        attention = self.attention_block
+        scales = (attention.attn_small, attention.attn_medium, attention.attn_large)
+        return {
+            "spatial_dropout": self.dropout2d.p,
+            "residual_dropout": shared("residual_dropout", (
+                block.dropout.p for block in (self.block1, self.block2, self.block3)
+            )),
+            "attention_dropout": shared("attention_dropout", (layer.mha.dropout for layer in scales)),
+            "attention_mlp_dropout": shared("attention_mlp_dropout", (layer.ff[2].p for layer in scales)),
+            "coord_mlp_dropout": (
+                [layer.p for layer in self.coord_conv.coord_mlp if isinstance(layer, nn.Dropout)]
+                if self.coord_conv.mode == "learnable" else None
+            ),
+        }
 
     def width_diagnostics(self) -> dict:
         """Report realized layer widths and GroupNorm choices without a forward pass."""
@@ -797,6 +846,7 @@ class AtariCNN_Final(nn.Module):
         x = self.coord_conv(x)  # (B*T, 32, H', W')
         x = self.gn_initial(x)
         x = F.silu(x)
+        x = self.dropout2d(x)
 
         out1 = self.block1(x)  # (B*T, 32, H1, W1)
         out2 = self.block2(out1)  # (B*T, 64, H2, W2)
@@ -843,7 +893,7 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         d_model=DEFAULT_SB3_D_MODEL,
         num_heads=DEFAULT_NUM_HEADS,
         ff_dim=DEFAULT_FF_DIM,
-        p_dropout=0.1,
+        p_dropout=DEFAULT_P_DROPOUT,
         use_rnn=False,
         rnn_type="LSTM",
         rnn_hidden_size=DEFAULT_RNN_HIDDEN_SIZE,
@@ -855,6 +905,11 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         se_reduction_ratio=None,
         se_hidden_channels=None,
         init_profile=DEFAULT_INIT_PROFILE,
+        spatial_dropout=DEFAULT_SPATIAL_DROPOUT,
+        residual_dropout=DEFAULT_RESIDUAL_DROPOUT,
+        attention_dropout=None,
+        attention_mlp_dropout=None,
+        coord_mlp_dropout=None,
     ):
         d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
             d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
@@ -885,6 +940,11 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
             se_reduction_ratio=se_reduction_ratio,
             se_hidden_channels=se_hidden_channels,
             init_profile=init_profile,
+            spatial_dropout=spatial_dropout,
+            residual_dropout=residual_dropout,
+            attention_dropout=attention_dropout,
+            attention_mlp_dropout=attention_mlp_dropout,
+            coord_mlp_dropout=coord_mlp_dropout,
         )
         # The standalone extractor sizes from either declared Box encoding.
         sizing_encoding: PixelEncoding
