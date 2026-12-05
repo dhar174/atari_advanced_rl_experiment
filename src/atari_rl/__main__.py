@@ -8,6 +8,7 @@ import sys
 import torch
 
 from .artifacts import Run, digest, runtime_identity, source_identity
+from .attention_diagnostics import EvaluationAttention, SCALES
 from .config import load_config, seeds_for
 from .evaluation import evaluate_checkpoint
 from .profiling import ProfileOptions
@@ -59,6 +60,10 @@ def main():
     evaluate.add_argument("--output", type=Path, required=True)
     evaluate.add_argument("--episodes", type=int, default=1)
     evaluate.add_argument("--action-mode", choices=("deterministic", "stochastic"), default="deterministic")
+    evaluate.add_argument('--attention-output', type=Path, help='write selected heatmaps to a new directory')
+    evaluate.add_argument('--attention-at', action='append', metavar='EPISODE:STEP', help='zero-based; repeatable')
+    evaluate.add_argument('--attention-scale', choices=(*SCALES, 'all'))
+    evaluate.add_argument('--attention-heads', metavar='averaged|all|INDEX[,INDEX…]')
     args = parser.parse_args()
     if args.command == "run":
         overrides = {field: value for field, value in (
@@ -71,11 +76,25 @@ def main():
             args.profile_options = ProfileOptions(**overrides) if args.profile else None
         except ValueError as error:
             run.error(str(error))
+    else:
+        args.attention = None
+        if args.attention_output:
+            try:
+                samples = [tuple(map(int, sample.split(':'))) for sample in (args.attention_at or ['0:0'])]
+                heads = args.attention_heads or 'averaged'
+                if heads not in ('averaged', 'all'):
+                    heads = tuple(map(int, heads.split(',')))
+                args.attention = EvaluationAttention(args.attention_output, samples, args.attention_scale or 'all', heads)
+            except ValueError as error:
+                evaluate.error(str(error))
+        elif args.attention_at or args.attention_scale or args.attention_heads:
+            evaluate.error('attention options require --attention-output')
     try:
         if args.command == "run":
             run_command(args)
         else:
-            result = evaluate_checkpoint(args.run_dir, args.output, episodes=args.episodes, mode=args.action_mode)
+            result = evaluate_checkpoint(args.run_dir, args.output, episodes=args.episodes, mode=args.action_mode,
+                                         attention=args.attention)
             print(f"Evaluation complete: {args.output} ({len(result['episodes'])} episode(s))", flush=True)
     except KeyboardInterrupt:
         return 130

@@ -12,6 +12,7 @@ from stable_baselines3.common.vec_env import VecEnv
 import torch
 
 from .artifacts import atomic_json, checkpoint_for, module_identity, now, runtime_identity
+from .attention_diagnostics import EvaluationAttention
 from .config import resolve_dqn_image_preprocessing
 from .coordinates import CoordinateEncoding, describe_coordinate_encoding, resolve_model_coordinates
 from .init_profiles import LEGACY_INIT_PROVENANCE, model_init_profile
@@ -22,7 +23,7 @@ from .training import reference_model_dropout, reference_model_widths, seed_proc
 from .vision import SB3AtariCNN_Final, sinusoidal_frequency_bands
 
 
-def collect_episodes(env, policy, *, episodes: int, seed: int, deterministic: bool) -> list[dict]:
+def collect_episodes(env, policy, *, episodes: int, seed: int, deterministic: bool, observe=None) -> list[dict]:
     if episodes < 1:
         raise ValueError("episodes must be at least one")
     vector = isinstance(env, VecEnv)
@@ -40,6 +41,8 @@ def collect_episodes(env, policy, *, episodes: int, seed: int, deterministic: bo
     length = 0
     with torch.inference_mode():
         while len(returns) < episodes:
+            if observe is not None:
+                observe(len(returns), length, obs)
             action, state = policy.predict(
                 obs if vector else np.expand_dims(obs, 0),
                 state=state, episode_start=np.array([start]), deterministic=deterministic,
@@ -280,9 +283,15 @@ def _load_checkpoint_with_widths(path: Path, manifest: dict) -> tuple[DQN, dict]
     return model, observed
 
 
-def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str) -> dict:
+def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str,
+                        attention: EvaluationAttention | None = None) -> dict:
     if output.exists():
         raise FileExistsError(output)
+    if attention is not None:
+        attention.validate_paths(run_dir, output)
+        if output.resolve().is_relative_to(run_dir.resolve()):
+            raise ValueError('diagnostic evaluation receipt must be outside the source run')
+        attention.observations.clear()
     if episodes < 1 or mode not in {"deterministic", "stochastic"}:
         raise ValueError("invalid evaluation request")
     manifest = json.loads((run_dir / "manifest.json").read_text())
@@ -305,6 +314,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         torch.set_num_threads(2)
         record["evaluator_runtime"] = runtime_identity()
         model, record["model_widths"] = _load_checkpoint_with_widths(path, manifest)
+        branches = attention.branches(model) if attention is not None else None
         validate_dqn_image_space(model.observation_space)
         if not all(network.normalize_images is True for network in (model.policy, model.q_net, model.q_net_target)):
             raise ValueError("DQN checkpoint must have SB3 image normalization enabled")
@@ -325,9 +335,17 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         try:
             record["protocol"] = effective
             results = collect_episodes(env, model, episodes=episodes, seed=seeds["eval_env"],
-                                       deterministic=mode == "deterministic")
+                                       deterministic=mode == "deterministic",
+                                       **({'observe': attention.observe} if attention is not None else {}))
         finally:
             env.close()
+        if attention is not None:
+            record['attention'] = attention.write(model, branches, output, dict(
+                run_id=record['run_id'], checkpoint=checkpoint,
+                checkpoint_training_decisions=training['decisions'],
+                environment=effective['env_id'], protocol=record['phase_protocol'],
+                evaluation_seeds=record['seeds'], action_mode=mode,
+            ))
         record.update(
             episodes=results, status="completed",
             epsilon=0.0 if mode == "deterministic" else float(model.exploration_rate),
@@ -337,6 +355,9 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
                       reason={"type": type(error).__name__, "message": str(error)}, ended_at=now())
         atomic_json(output, record, replace=False)
         raise
+    finally:
+        if attention is not None:
+            attention.observations.clear()
     record["ended_at"] = now()
     atomic_json(output, record, replace=False)
     return record
