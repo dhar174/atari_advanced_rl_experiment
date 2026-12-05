@@ -63,10 +63,11 @@ Latency percentiles are nearest-rank over observed calls. Inclusive time
 includes nested stages like replay tensor conversion. Sum exclusive totals
 to avoid double counting. Unattributed time includes work outside timed
 calls, such as loop orchestration, target arithmetic, and timer overhead.
-Environment steps include the wrapper stack and any autoreset work. The
-report is a measured CPU diagnostic, not a throughput comparison or an
-operator trace. Use longer, repeatable windows before making optimization
-decisions. Profiling is off by default.
+Installation and teardown of the timing wrappers are outside the measured
+steady-state window. Environment steps include the wrapper stack and any
+autoreset work. The report is a measured CPU diagnostic, not a throughput
+comparison or an operator trace. Use longer, repeatable windows before
+making optimization decisions. Profiling is off by default.
 
 ### Atari image normalization
 

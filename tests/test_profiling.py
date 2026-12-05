@@ -54,6 +54,27 @@ def test_stage_totals_percentiles_and_unattributed_wall_time():
     assert stages["target_update"]["status"] == "not_called"
 
 
+def test_closing_device_timer_does_not_mask_workload_error():
+    profile = StageProfiler(ProfileOptions())
+    profile.advance("steady_state")
+    calls = 0
+
+    def gpu_timer():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("closing device sync failed")
+        return profile.clock()
+
+    profile.device_clock = gpu_timer
+    with pytest.raises(ValueError, match="original workload error") as caught:
+        with profile.stage("backward", device_work=True):
+            raise ValueError("original workload error")
+    assert any("closing device sync failed" in note for note in caught.value.__notes__)
+    profile.finish()
+    assert profile.phases["steady_state"]["stages"]["backward"]["status"] == "not_called"
+
+
 def test_stage_timer_synchronizes_before_clock_read_on_cuda():
     events = []
     clock = iter((10, 25))

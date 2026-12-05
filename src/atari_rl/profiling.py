@@ -123,16 +123,26 @@ class StageProfiler:
         timer = self.device_clock if device_work else self.clock
         start = timer()
         self._stack.append(0)
+        failure = None
         try:
             yield
+        except BaseException as operation_error:
+            failure = operation_error
+            raise
         finally:
             children = self._stack.pop()
-            elapsed = timer() - start
-            if self._stack:
-                self._stack[-1] += elapsed
-            entry = self._samples.setdefault(name, _Samples())
-            entry.durations.append(elapsed)
-            entry.exclusive += elapsed - children
+            try:
+                elapsed = timer() - start
+            except BaseException as timer_error:
+                if failure is None:
+                    raise
+                failure.add_note(f"could not close profiling span {name}: {timer_error}")
+            else:
+                if self._stack:
+                    self._stack[-1] += elapsed
+                entry = self._samples.setdefault(name, _Samples())
+                entry.durations.append(elapsed)
+                entry.exclusive += elapsed - children
 
     def finish(self, now=None):
         if self.phase is None:
