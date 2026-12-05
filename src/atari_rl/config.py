@@ -4,6 +4,7 @@ from pathlib import Path
 import tomllib
 
 from .coordinates import resolve_model_coordinates
+from .se_capacity import DEFAULT_SE_MODE, SE_MODEL_KEYS, resolve_model_se_capacity
 
 SEED_LABELS = (
     "train_python", "train_numpy", "train_torch", "train_env", "train_action", "train_observation",
@@ -47,8 +48,20 @@ def resolve_dqn_image_preprocessing(settings: dict | None) -> dict[str, str]:
     return expected
 
 
+def _validate_se_placement(value: object, path: tuple[str, ...] = ()) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in SE_MODEL_KEYS and path != ("model",):
+                raise ValueError(f"{'.'.join((*path, key))} belongs in [model]")
+            _validate_se_placement(child, (*path, key))
+    elif isinstance(value, list):
+        for i, child in enumerate(value):
+            _validate_se_placement(child, (*path, str(i)))
+
+
 def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     data = tomllib.loads(Path(path).read_text())
+    _validate_se_placement(data)
     if data["schema_version"] != 1:
         raise ValueError("unrecognized config schema")
     if protocol not in data["protocol"]:
@@ -61,6 +74,8 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
     if model["use_rnn"]:
         raise ValueError("the reference profile is feedforward; recurrent integration is tracked separately")
     coordinate_encoding = resolve_model_coordinates(model)
+    se_capacity = resolve_model_se_capacity(model)
+    model.setdefault("se_mode", DEFAULT_SE_MODE)
     model.update(
         coord_mode=coordinate_encoding["mode"],
         coord_num_freq=coordinate_encoding["num_freq"],
@@ -79,5 +94,6 @@ def load_config(path: str | Path, protocol: str, budget: str) -> dict:
         "schema_version": 1, "protocol_name": protocol, "budget_name": budget,
         "protocol": spec, "budget": values, "model": model, "dqn": data["dqn"],
         "coordinate_encoding": coordinate_encoding,
+        "se_capacity": se_capacity,
         "image_preprocessing": resolve_dqn_image_preprocessing(data.get("image_preprocessing")),
     }

@@ -3,6 +3,7 @@
 The notebook remains the source record for the active and dormant modes.
 """
 import math
+from numbers import Real
 
 import numpy as np
 import torch
@@ -14,6 +15,9 @@ from .coordinates import (
     DEFAULT_COORD_MODE, DEFAULT_COORD_NORMALIZE, DEFAULT_COORD_NUM_FREQ, describe_coordinate_encoding,
 )
 from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
+from .se_capacity import (
+    DEFAULT_SE_MODE, HISTORICAL_SE_MULTIPLIER, SE_STAGE_CHANNELS, positive_int, resolve_se_capacity,
+)
 
 _base_coord_cache = {}
 
@@ -222,21 +226,25 @@ class FiLMGatedDWConv2d(nn.Module):
 # Squeeze-and-Excitation
 # -------------------------------------------------
 class SEBlock(nn.Module):
-    """
-    Squeeze and Excitation Block
-    Args:
-        channels (int): Number of input channels
-        reduction_factor (float): Reduction factor for the number of channels in the bottleneck
+    """Recalibrate channels using a hidden width, divisor, or channel multiplier."""
 
-    Squeeze-and-Excitation block that adaptively recalibrates channel-wise feature responses by explicitly modelling interdependencies between channels.
-
-    """
-
-    def __init__(self, channels, reduction_factor=0.25):
+    def __init__(self, channels, channel_multiplier=0.25, *,
+                 reduction_ratio=None, hidden_channels=None):
         super().__init__()
-        reduced_channels = max(1, int(channels * reduction_factor))
-        self.fc1 = nn.Conv2d(channels, reduced_channels, kernel_size=1)
-        self.fc2 = nn.Conv2d(reduced_channels, channels, kernel_size=1)
+        positive_int(channels, "channels")
+        if (not isinstance(channel_multiplier, Real) or isinstance(channel_multiplier, bool)
+                or not 0 < channel_multiplier < math.inf):
+            raise ValueError("channel_multiplier must be finite and positive")
+        if reduction_ratio is not None:
+            positive_int(reduction_ratio, "reduction_ratio")
+        if hidden_channels is not None:
+            width = positive_int(hidden_channels, "hidden_channels")
+        elif reduction_ratio is not None:
+            width = max(1, channels // reduction_ratio)
+        else:
+            width = max(1, int(channels * channel_multiplier))
+        self.fc1 = nn.Conv2d(channels, width, kernel_size=1)
+        self.fc2 = nn.Conv2d(width, channels, kernel_size=1)
 
     def forward(self, x):
         # Squeeze: global avg pool
@@ -260,9 +268,11 @@ class ResidualGatedBlock(nn.Module):
         out_channels,
         stride=1,
         groups=1,
-        reduction_factor=16,
+        channel_multiplier=HISTORICAL_SE_MULTIPLIER,
         max_groups_gn=4,   # Now you can tune this
         dropout_prob=0.1,
+        *,
+        se_hidden_channels=None,
     ):
         super().__init__()
         # Validate parameters
@@ -285,7 +295,8 @@ class ResidualGatedBlock(nn.Module):
         )
         self.gn2 = nn.GroupNorm(num_groups=num_groups, num_channels=out_channels)
 
-        self.se = SEBlock(out_channels, reduction_factor=reduction_factor)
+        self.se = SEBlock(out_channels, channel_multiplier=channel_multiplier,
+                          hidden_channels=se_hidden_channels)
 
         self.shortcut = nn.Sequential()
         if stride != 1 or in_channels != out_channels:
@@ -470,12 +481,20 @@ class AtariCNN_Final(nn.Module):
         coord_mode=DEFAULT_COORD_MODE,
         coord_num_freq=DEFAULT_COORD_NUM_FREQ,
         coord_normalize=DEFAULT_COORD_NORMALIZE,
+        se_mode=DEFAULT_SE_MODE,
+        se_reduction_ratio=None,
+        se_hidden_channels=None,
     ):
         super().__init__()
+        se_capacity = resolve_se_capacity(
+            se_mode=se_mode, se_reduction_ratio=se_reduction_ratio,
+            se_hidden_channels=se_hidden_channels,
+        )
+        hidden1, hidden2, hidden3 = (block["hidden_channels"] for block in se_capacity["blocks"])
         self.use_rnn = use_rnn
         self.rnn_type = rnn_type
         self.rnn_hidden_size = rnn_hidden_size
-        initial_channels = 48  # Fixed visual stem output width for every coordinate mode.
+        initial_channels, block2_channels, block3_channels = SE_STAGE_CHANNELS
         # Initial CoordConv
         self.coord_conv = CoordConv2d(
             n_input_channels, initial_channels, kernel_size=8, stride=4, padding=0,
@@ -485,12 +504,17 @@ class AtariCNN_Final(nn.Module):
         self.dropout2d = nn.Dropout2d(p=p_dropout)  # Apply Dropout2d here
         # Residual blocks
         self.block1 = ResidualGatedBlock(
-            initial_channels, initial_channels, stride=1, groups=1, max_groups_gn=4
+            initial_channels, initial_channels, stride=1, groups=1, max_groups_gn=4,
+            se_hidden_channels=hidden1,
         )
         self.block2 = ResidualGatedBlock(
-            initial_channels, 64, stride=2, groups=1, max_groups_gn=4
+            initial_channels, block2_channels, stride=2, groups=1, max_groups_gn=4,
+            se_hidden_channels=hidden2,
         )
-        self.block3 = ResidualGatedBlock(64, 64, stride=1, groups=1, max_groups_gn=4)
+        self.block3 = ResidualGatedBlock(
+            block2_channels, block3_channels, stride=1, groups=1, max_groups_gn=4,
+            se_hidden_channels=hidden3,
+        )
         def valid_num_groups(num_groups, num_channels):
             return max(1, min(num_groups, num_channels))
 
@@ -502,9 +526,9 @@ class AtariCNN_Final(nn.Module):
         # Fuse multi-scale outputs
         self.proj_small  = nn.Conv2d(initial_channels, d_model, kernel_size=1)
 
-        self.proj_medium = nn.Conv2d(64, d_model, kernel_size=1)
+        self.proj_medium = nn.Conv2d(block2_channels, d_model, kernel_size=1)
 
-        self.proj_large  = nn.Conv2d(64, d_model, kernel_size=1)
+        self.proj_large  = nn.Conv2d(block3_channels, d_model, kernel_size=1)
 
 
         # Multi-scale Attention Block
@@ -815,6 +839,9 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         coord_mode=DEFAULT_COORD_MODE,
         coord_num_freq=DEFAULT_COORD_NUM_FREQ,
         coord_normalize=DEFAULT_COORD_NORMALIZE,
+        se_mode=DEFAULT_SE_MODE,
+        se_reduction_ratio=None,
+        se_hidden_channels=None,
     ):
         if features_dim <= 0 or features_dim is None:
             raise ValueError("features_dim must be a positive integer.")
@@ -845,6 +872,9 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
             coord_mode=coord_mode,
             coord_num_freq=coord_num_freq,
             coord_normalize=coord_normalize,
+            se_mode=se_mode,
+            se_reduction_ratio=se_reduction_ratio,
+            se_hidden_channels=se_hidden_channels,
         )
         # The standalone extractor sizes from either declared Box encoding.
         sizing_encoding: PixelEncoding
