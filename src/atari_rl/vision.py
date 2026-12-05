@@ -681,6 +681,10 @@ class AtariCNN_Final(nn.Module):
         def capture(name):
             def hook(_module, _inputs, output):
                 sigmoid = output.detach().sigmoid()
+                # Measure the gate as computed, but do not round the cutoffs
+                # to its low-precision dtype before comparing.
+                if sigmoid.dtype in (torch.float16, torch.bfloat16):
+                    sigmoid = sigmoid.float()
                 gates[name] = {
                     **tensor_statistics(sigmoid),
                     "saturation_fraction": ((sigmoid <= 0.01) | (sigmoid >= 0.99)).float().mean().item(),

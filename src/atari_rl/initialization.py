@@ -60,7 +60,9 @@ class InitializationPlan:
 
 
 def tensor_statistics(tensor: torch.Tensor) -> dict[str, float | int]:
-    value = tensor.detach().float()
+    value = tensor.detach()
+    if value.dtype in (torch.float16, torch.bfloat16):
+        value = value.float()
     if not value.isfinite().all():
         raise FloatingPointError("nonfinite initialization diagnostic")
     return {

@@ -141,6 +141,18 @@ def test_profiles_reproducible_and_only_change_gate_roles():
                       (".film_gamma.", ".film_beta.weight", ".se.fc2."))}
 
 
+def test_bfloat16_diagnostic_does_not_round_saturation_cutoff():
+    torch.set_num_threads(2)
+    model = AtariCNN_Final(**SMALL).to(torch.bfloat16)
+    gamma = model.block1.gconv1.film_gamma
+    with torch.no_grad():
+        gamma.weight.zero_()
+        gamma.bias.fill_(4.5)
+    reading = model.initialization_diagnostics()["gates"]["block1.gconv1.film_gamma"]
+    assert reading["min"] == reading["max"] == 0.98828125
+    assert reading["saturation_fraction"] == 0.0
+
+
 @pytest.mark.parametrize("profile", PROFILES)
 @pytest.mark.parametrize("rnn_type", ["LSTM", "GRU"])
 def test_recurrent_forward_with_explicit_state(profile, rnn_type):
