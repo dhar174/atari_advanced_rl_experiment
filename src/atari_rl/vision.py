@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
 from .attention_diagnostics import (
-    MAX_BYTES, capture_state, check_layout, render_attention, suspend_attention_capture, weight_bytes,
+    MAX_BYTES, batch_tokens, capture_state, check_layout, render_attention, suspend_attention_capture, weight_bytes,
 )
 from .coordinates import (
     DEFAULT_COORD_MODE, DEFAULT_COORD_NORMALIZE, DEFAULT_COORD_NUM_FREQ, describe_coordinate_encoding,
@@ -389,14 +389,19 @@ class SimpleAttentionBlock(nn.Module):
             x_norm, x_norm, x_norm,
             key_padding_mask=key_padding_mask,
             need_weights=legacy or selected is not None,
-            average_attn_weights=selected is not None and not selected[1],
+            average_attn_weights=not legacy and (selected is None or not selected[2]),
         )
 
         if selected is not None:
             capture.retain(selected, attn_weights, grid)
         elif legacy:
-            batch, tokens, _ = x_norm.shape
-            check_layout(attn_weights, (batch, self.mha.num_heads, tokens, tokens))
+            batch, tokens = batch_tokens(x_norm)
+            shape = (batch, self.mha.num_heads, tokens, tokens)
+            if x_norm.ndim == 2:
+                check_layout(attn_weights, shape[1:])
+                attn_weights = attn_weights.unsqueeze(0)
+            else:
+                check_layout(attn_weights, shape)
             self.attention_maps.clear()
             self.attention_maps.append(attn_weights.detach().to(device='cpu', copy=True))
 

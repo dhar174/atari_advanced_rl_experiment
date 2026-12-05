@@ -19,8 +19,12 @@ _capture = ContextVar('atari_attention_capture', default=None)
 _suspended = ContextVar('atari_attention_suspended', default=False)
 
 
+def batch_tokens(x):
+    return (1, x.shape[0]) if x.ndim == 2 else tuple(x.shape[:2])
+
+
 def weight_bytes(x, heads):
-    batch, tokens, _ = x.shape
+    batch, tokens = batch_tokens(x)
     return batch * heads * tokens ** 2 * max(4, x.element_size())
 
 
@@ -43,6 +47,7 @@ def check_layout(weights, shape):
 @dataclass(frozen=True)
 class AttentionMap:
     scale: str
+    forward_index: int
     sample: tuple[int, int]
     grid: tuple[int, int] | None
     heads: tuple[int, ...]
@@ -81,7 +86,7 @@ class AttentionCapture:
         self.calls[scale] += 1
         if call % self.every or self.retained[scale] >= self.max_samples:
             return None
-        batch, tokens, _ = x.shape
+        batch, tokens = batch_tokens(x)
         b, t = self.sample
         batches, times = batch_time or (batch, 1)
         if batches * times != batch or b >= batches or t >= times:
@@ -96,16 +101,17 @@ class AttentionCapture:
             self.skipped[scale] = 'retention_budget_exceeded'
             return None
         shape = (batch, block.mha.num_heads, tokens, tokens) if heads else (batch, tokens, tokens)
-        return scale, heads, b * times + t, shape
+        return scale, call, heads, b * times + t, shape if x.ndim == 3 else shape[1:]
 
     def retain(self, selection, weights, grid):
-        scale, heads, index, shape = selection
+        scale, call, heads, index, shape = selection
         check_layout(weights, shape)
-        selected = weights.detach()[index]
+        unbatched = len(shape) == (3 if heads else 2)
+        selected = weights.detach() if unbatched else weights.detach()[index]
         if heads:
             selected = selected[list(heads)]
         selected = selected.to(device='cpu', copy=True)
-        self.maps.append(AttentionMap(scale, self.sample, grid, heads, shape, selected))
+        self.maps.append(AttentionMap(scale, call, self.sample, grid, heads, shape, selected))
         self.retained[scale] += 1
         self.retained_bytes += selected.numel() * selected.element_size()
 
@@ -163,7 +169,7 @@ def render_attention(weights, heads, path=None, *, title=None):
     if title:
         figure.suptitle(title)
     if path is not None:
-        canvas.print_png(path)
+        figure.savefig(path)
     else:
         canvas.draw()
 
@@ -187,8 +193,9 @@ class EvaluationAttention:
     def validate_paths(self, run_dir, output):
         if self.directory.is_relative_to(run_dir.resolve()):
             raise ValueError('attention output must be outside the source run')
-        if output.resolve().is_relative_to(self.directory):
-            raise ValueError('evaluation receipt must be outside the attention output directory')
+        output = output.resolve()
+        if output.is_relative_to(self.directory) or self.directory.is_relative_to(output):
+            raise ValueError('evaluation receipt and attention output must not contain each other')
         if self.directory.exists():
             raise FileExistsError(self.directory)
 
@@ -213,6 +220,7 @@ class EvaluationAttention:
             path = self.directory / name
             render_attention(item.weights, item.heads, path, title=f'{item.scale} · episode {episode} · step {step}')
             maps.append(dict(path=name, sha256=digest(path), scale=item.scale, heads=item.heads,
+                             forward_index=item.forward_index,
                              averaged_heads=item.averaged_heads, returned_shape=item.returned_shape,
                              retained_shape=list(item.weights.shape), weight_dtype=str(item.weights.dtype),
                              grid=item.grid, token_order='row_major', batch_index=0, time_index=0))

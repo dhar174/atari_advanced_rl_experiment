@@ -291,6 +291,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         attention.validate_paths(run_dir, output)
         if output.resolve().is_relative_to(run_dir.resolve()):
             raise ValueError('diagnostic evaluation receipt must be outside the source run')
+        attention.observations.clear()
     if episodes < 1 or mode not in {"deterministic", "stochastic"}:
         raise ValueError("invalid evaluation request")
     manifest = json.loads((run_dir / "manifest.json").read_text())
@@ -354,6 +355,9 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
                       reason={"type": type(error).__name__, "message": str(error)}, ended_at=now())
         atomic_json(output, record, replace=False)
         raise
+    finally:
+        if attention is not None:
+            attention.observations.clear()
     record["ended_at"] = now()
     atomic_json(output, record, replace=False)
     return record

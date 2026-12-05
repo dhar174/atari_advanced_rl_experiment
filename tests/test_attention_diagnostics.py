@@ -17,6 +17,9 @@ def test_legacy_attention_has_a_head_axis_and_retains_only_latest(tmp_path):
     output = tmp_path / 'legacy.png'
     block.visualize_attention(output)
     assert output.read_bytes().startswith(b'\x89PNG')
+    svg = tmp_path / 'legacy.svg'
+    block.visualize_attention(svg)
+    assert b'<svg' in svg.read_bytes()
     assert len(block.pop_attention_maps()) == 1
     assert block.attention_maps == []
 
@@ -141,7 +144,64 @@ def test_capture_frequency_and_retention_do_not_request_extra_weights(monkeypatc
             block(torch.zeros(1, 4, 8))
     assert wanted == [True, False, True, False, False, False]
     assert len(capture.maps) == 2
+    assert [item.forward_index for item in capture.maps] == [0, 2]
     with capture_attention({'small': block}, max_retained_bytes=63) as capture:
         block(torch.zeros(1, 4, 8))
     assert capture.skipped == {'small': 'retention_budget_exceeded'}
     assert wanted[-1] is False
+
+
+def test_capture_preserves_unbatched_inputs_and_padding_mask():
+    from atari_rl.attention_diagnostics import capture_attention
+
+    block = SimpleAttentionBlock(8, 2, 16).eval()
+    x = torch.zeros(4, 8)
+    mask = torch.tensor([False, True, False, True])
+    with torch.inference_mode():
+        baseline = block(x, key_padding_mask=mask)
+        block.record_attention = True
+        torch.testing.assert_close(block(x, key_padding_mask=mask), baseline)
+        legacy, = block.pop_attention_maps()
+        assert legacy.shape == (1, 2, 4, 4)
+        assert not torch.count_nonzero(legacy[..., mask])
+        with capture_attention({'small': block}, heads='averaged') as capture:
+            torch.testing.assert_close(block(x, key_padding_mask=mask), baseline)
+    item, = capture.maps
+    assert item.returned_shape == (4, 4)
+    assert item.weights.shape == (4, 4)
+    assert not torch.count_nonzero(item.weights[..., mask])
+
+
+def test_evaluation_capture_clears_snapshots_on_rollout_failure(tmp_path, monkeypatch):
+    import numpy as np
+    from atari_rl import evaluation
+    from atari_rl.attention_diagnostics import EvaluationAttention
+
+    capture = EvaluationAttention(tmp_path / 'maps', [(0, 0)], 'all', 'averaged')
+    capture.observe(0, 0, np.ones((1, 4, 84, 84), dtype=np.uint8))
+
+    def fail_load(*_):
+        assert capture.observations == {}
+        capture.observe(0, 0, np.zeros((1, 4, 84, 84), dtype=np.uint8))
+        raise RuntimeError('failed after observation')
+
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'manifest.json').write_text(json.dumps(dict(schema_version=1, run_id='r', training={
+        'status': 'completed', 'checkpoint': {'path': 'checkpoint.zip', 'sha256': 'unused'},
+    }, config={'protocol_name': 'legacy'}, seeds={})))
+    monkeypatch.setattr(evaluation, 'checkpoint_for', lambda *_: source / 'checkpoint.zip')
+    monkeypatch.setattr(evaluation, '_load_checkpoint_with_widths', fail_load)
+    with pytest.raises(RuntimeError, match='failed after observation'):
+        evaluation.evaluate_checkpoint(source, tmp_path / 'failed.json', episodes=1,
+                                       mode='deterministic', attention=capture)
+    assert capture.observations == {}
+
+
+def test_attention_output_and_eval_receipt_cannot_contain_each_other(tmp_path):
+    from atari_rl.attention_diagnostics import EvaluationAttention
+
+    output = tmp_path / 'evaluation.json'
+    capture = EvaluationAttention(output / 'maps', [(0, 0)], 'all', 'averaged')
+    with pytest.raises(ValueError, match='must not contain'):
+        capture.validate_paths(tmp_path / 'source', output)
