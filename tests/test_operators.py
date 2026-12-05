@@ -115,6 +115,37 @@ def test_shortened_kernel_labels_remain_distinct():
     assert left != right and len(left) <= 256 and len(right) <= 256
 
 
+def test_failure_after_native_start_cleans_up_owned_kineto(monkeypatch):
+    original = torch.profiler.profile.add_metadata_json
+    owners = []
+
+    def interrupt(self, key, value):
+        if key == 'profile_memory':
+            owners.append(self)
+            raise RuntimeError('test native metadata failure')
+        return original(self, key, value)
+
+    monkeypatch.setattr(torch.profiler.profile, 'add_metadata_json', interrupt)
+    try:
+        with pytest.raises(RuntimeError, match='test native metadata failure'):
+            with OperatorRecorder('cpu') as recorder:
+                pytest.fail('operator trace should not have reached the workload')
+        assert owners and not torch.autograd._profiler_enabled()
+    finally:
+        if owners and torch.autograd._profiler_enabled():
+            owners[-1].__exit__(None, None, None)
+
+
+def test_operator_recorder_does_not_stop_external_profiler():
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as external:
+        with pytest.raises(RuntimeError, match='external PyTorch profiler'):
+            with OperatorRecorder('cpu'):
+                pytest.fail('a second profiler should not start')
+        assert torch.autograd._profiler_enabled()
+        torch.ones(3).sum()
+    assert any(row.name == 'aten::sum' for row in external.events())
+
+
 def test_serialized_byte_cap_preserves_dispatch_and_trims_events(tmp_path, monkeypatch):
     monkeypatch.setattr('atari_rl.operators.MAX_JSON_BYTES', 1040)
     report = dict(attention=[{'observed': 'aten::_native_multi_head_attention'}],

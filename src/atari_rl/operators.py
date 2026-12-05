@@ -125,6 +125,10 @@ class OperatorRecorder:
             raise
 
     def _start(self):
+        # PyTorch 2.5.1 exposes this native state probe. Never nest into or
+        # tear down a trace we did not start.
+        if torch.autograd._profiler_enabled():
+            raise RuntimeError('an external PyTorch profiler is already active')
         supported = torch.profiler.supported_activities()
         cpu, cuda = torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA
         if cpu not in supported:
@@ -145,7 +149,10 @@ class OperatorRecorder:
             self.active = True
         except BaseException as error:
             try:
-                if native_started:
+                # Kineto can start before native __enter__ finishes writing
+                # metadata. In that case the matching native exit is ours.
+                if native_started or torch.autograd._profiler_enabled():
+                    self.started_trace = True
                     self.profiler.__exit__(type(error), error, error.__traceback__)
             except BaseException as close_error:
                 error.add_note(f'could not close partially started operator profiler: {close_error}')
@@ -168,8 +175,16 @@ class OperatorRecorder:
             try:
                 self.profiler.__exit__(exc_type, error, tb)
             except BaseException as close_error:
-                self.profiler = None
                 failures.append(('close native operator profile', close_error))
+                # A native close may itself be interrupted before it stops.
+                # Retry just the stop of this owned trace if still enabled.
+                try:
+                    if torch.autograd._profiler_enabled():
+                        self.profiler.stop()
+                except BaseException as stop_error:
+                    failures.append(('stop native operator profile after close failed', stop_error))
+                finally:
+                    self.profiler = None
         finally:
             try:
                 _ACTIVE.reset(self.token)
