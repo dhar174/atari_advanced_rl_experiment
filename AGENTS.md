@@ -22,3 +22,9 @@ intended design work, including dormant and broken capabilities and modes.
 
 Use the [acceptance gates](reports/04_EXPERIMENTS_AND_ACCEPTANCE.md) to distinguish
 what a check proves from what still needs real integration evidence.
+
+## Optional Antigravity workflow
+
+When using Antigravity, see [the optional specialist roster](GEMINI.md).
+It does not replace the preservation rules or acceptance gates above.
+Delegation and external memory are not required to work in this repository.
