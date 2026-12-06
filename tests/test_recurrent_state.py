@@ -240,3 +240,17 @@ def test_native_recurrence_accepts_pinned_assault_observations():
             assert all(t.shape == (1, 1, 7) and torch.isfinite(t).all() for t in state_tensors(state))
     finally:
         env.close()
+
+
+@pytest.mark.parametrize("name", ["LTSM", "", 3, None])
+def test_native_recurrent_rejects_invalid_cell_name(name):
+    with pytest.raises(ValueError, match="rnn_type"):
+        recurrent(name)
+
+
+@pytest.mark.parametrize("name,cell_class", [("lStM", torch.nn.LSTM), ("gRu", torch.nn.GRU)])
+def test_native_recurrent_mode_names_are_case_insensitive(name, cell_class):
+    model = recurrent(name).eval()
+    assert isinstance(model.rnn, cell_class)
+    _, state = model(pixels(2, 1))
+    assert isinstance(state, tuple) == (cell_class is torch.nn.LSTM)

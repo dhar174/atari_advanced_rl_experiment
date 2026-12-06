@@ -59,3 +59,176 @@ def test_stochastic_policy_mode():
     p = Policy()
     collect_episodes(Toy(False), p, episodes=1, seed=3, deterministic=False)
     assert not any(call[-1] for call in p.calls)
+
+
+class CheckpointImages(gym.Env):
+    def __init__(self, *, actions=2, dtype=np.uint8):
+        self.observation_space = gym.spaces.Box(0, 255, (4, 84, 84), dtype=dtype)
+        self.action_space = gym.spaces.Discrete(actions)
+        self.resets = self.steps = 0
+        self.closed = False
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        self.resets += 1
+        return self.observation_space.low.copy(), {}
+
+    def step(self, action):
+        self.steps += 1
+        return self.observation_space.low.copy(), 1.0, True, False, {}
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture(scope="module")
+def trained_checkpoint(tmp_path_factory):
+    from atari_rl import training
+    from atari_rl.artifacts import Run
+    from atari_rl.config import load_config, seeds_for
+
+    config = load_config("configs/assault.toml", "legacy", "smoke")
+    config["model"].update(features_dim=16, d_model=16, num_heads=2, ff_dim=16)
+    config["budget"].update(decisions=4, learning_starts=3, buffer_size=8)
+    config["dqn"]["batch_size"] = 1
+    effective = dict(config["protocol"], actions=["NOOP", "FIRE"])
+    run_dir = tmp_path_factory.mktemp("checkpoint-identity") / "training"
+
+    with pytest.MonkeyPatch.context() as patch, Run(run_dir, {"config": config, "seeds": seeds_for(42)}) as run:
+        patch.setattr(training, "make_env", lambda *args, **kwargs: (CheckpointImages(), effective, None))
+        training.train_reference(run, config, seeds_for(42))
+        run.phase("evaluation", status="completed")
+        run.complete()
+    return run_dir
+
+
+@pytest.mark.parametrize(
+    "case,error",
+    [
+        ("matching", None),
+        ("steps", "checkpoint training decisions"),
+        ("updates", "checkpoint optimizer updates"),
+        ("noninteger-updates", "manifest optimizer updates"),
+        ("observation-space", "Observation spaces do not match"),
+        ("action-space", "Action spaces do not match"),
+        ("evaluation-action-order", "ordered action meanings"),
+        ("checkpoint-action-order", "checkpoint ordered action meanings"),
+        ("legacy", None),
+        ("legacy-action-order", "ordered action meanings"),
+        ("legacy-missing-fields", None),
+    ],
+)
+def test_checkpoint_identity_before_evaluation(tmp_path, monkeypatch, trained_checkpoint, case, error):
+    import json
+    import shutil
+
+    from stable_baselines3 import DQN
+
+    from atari_rl import evaluation
+    from atari_rl.artifacts import digest
+
+    manifest = json.loads((trained_checkpoint / "manifest.json").read_text())
+    training = manifest["training"]
+    source = trained_checkpoint / "checkpoint.zip"
+    checkpoint = tmp_path / source.name
+    if case.startswith("legacy"):
+        model = DQN.load(source, device="cpu", custom_objects={"buffer_size": 1})
+        vars(model).pop("atari_action_meanings", None)
+        model.save(checkpoint)
+        training["checkpoint"]["sha256"] = digest(checkpoint)
+    else:
+        shutil.copyfile(source, checkpoint)
+    assert digest(checkpoint) == training["checkpoint"]["sha256"]
+
+    effective = dict(training["protocol"])
+    if case == "steps":
+        training["decisions"] += 1
+    elif case == "updates":
+        training["optimizer_updates"] += 1
+    elif case == "noninteger-updates":
+        training["optimizer_updates"] = float(training["optimizer_updates"])
+    elif case in {"evaluation-action-order", "checkpoint-action-order", "legacy-action-order"}:
+        effective["actions"] = list(reversed(effective["actions"]))
+        if case == "checkpoint-action-order":
+            training["protocol"]["actions"] = effective["actions"]
+    elif case == "legacy-missing-fields":
+        for key in ("decisions", "optimizer_updates", "protocol"):
+            del training[key]
+
+    env = CheckpointImages(
+        actions=3 if case == "action-space" else 2,
+        dtype=np.float32 if case == "observation-space" else np.uint8,
+    )
+    constructed = []
+
+    def make_eval_env(*args, **kwargs):
+        constructed.append(env)
+        return env, effective, None
+
+    monkeypatch.setattr(evaluation, "make_env", make_eval_env)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    output = tmp_path / "evaluation.json"
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            evaluation.evaluate_checkpoint(tmp_path, output, episodes=1, mode="deterministic")
+        receipt = json.loads(output.read_text())
+        assert receipt["status"] == "failed" and "episodes" not in receipt
+        assert env.resets == env.steps == 0
+        assert env.closed == bool(constructed)
+    else:
+        receipt = evaluation.evaluate_checkpoint(tmp_path, output, episodes=1, mode="deterministic")
+        assert receipt["status"] == "completed" and env.steps == 1
+        assert env.closed
+        if case == "legacy-missing-fields":
+            assert receipt["checkpoint_identity"] == {
+                "decisions": None, "optimizer_updates": None, "action_meanings_source": "unverified",
+            }
+        else:
+            assert receipt["checkpoint_identity"] == {
+                "decisions": 4, "optimizer_updates": 1,
+                "action_meanings_source": "training_manifest" if case == "legacy" else "checkpoint",
+            }
+
+
+@pytest.mark.parametrize("fail_receipt", [False, True])
+def test_evaluation_preserves_interruption_when_cleanup_fails(tmp_path, monkeypatch, trained_checkpoint, fail_receipt):
+    import json
+
+    from atari_rl import evaluation
+
+    original = KeyboardInterrupt("evaluation cancelled")
+    env = CheckpointImages()
+
+    def fail_rollout(*_args, **_kwargs):
+        raise original
+
+    def fail_close():
+        env.closed = True
+        raise OSError("evaluation environment close failed")
+
+    def fail_write(*_args, **_kwargs):
+        raise PermissionError("evaluation receipt write denied")
+
+    monkeypatch.setattr(env, "close", fail_close)
+    manifest = json.loads((trained_checkpoint / "manifest.json").read_text())
+    protocol = manifest["training"]["protocol"]
+    monkeypatch.setattr(evaluation, "make_env", lambda *_a, **_kw: (env, protocol, None))
+    monkeypatch.setattr(evaluation, "collect_episodes", fail_rollout)
+    if fail_receipt:
+        monkeypatch.setattr(evaluation, "atomic_json", fail_write)
+
+    output = tmp_path / "evaluation.json"
+    with pytest.raises(KeyboardInterrupt) as caught:
+        evaluation.evaluate_checkpoint(trained_checkpoint, output, episodes=1, mode="deterministic")
+    assert caught.value is original and env.closed
+    assert any("environment close failed" in note for note in original.__notes__)
+    if fail_receipt:
+        assert any("receipt write denied" in note for note in original.__notes__)
+        assert not output.exists()
+    else:
+        receipt = json.loads(output.read_text())
+        assert receipt["status"] == "interrupted"
+        assert receipt["reason"] == {
+            "type": "KeyboardInterrupt", "message": "evaluation cancelled", "notes": original.__notes__,
+        }

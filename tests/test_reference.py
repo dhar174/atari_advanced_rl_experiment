@@ -82,3 +82,43 @@ def test_real_q_network_normalizes_once():
         assert not set(owner) & {id(p) for p in model.q_net_target.parameters()}
     finally:
         env.close()
+
+
+@pytest.mark.parametrize("n_steps", [1, 3])
+def test_resolved_replay_samples_configured_horizon(tmp_path, monkeypatch, n_steps):
+    from stable_baselines3.common.buffers import NStepReplayBuffer, ReplayBuffer
+
+    from atari_rl.config import load_config
+    from atari_rl.training import build_model
+
+    source = (ROOT / "configs/assault.toml").read_text()
+    if n_steps == 3:
+        source = source.replace("n_steps = 1", "n_steps = 3").replace("gamma = 0.99", "gamma = 0.5")
+    path = tmp_path / "replay.toml"
+    path.write_text(source)
+    env = Images()
+    torch.set_num_threads(2)
+    model = build_model(env, load_config(path, "legacy", "smoke"))
+    try:
+        replay = model.replay_buffer
+        assert type(replay) is (ReplayBuffer if n_steps == 1 else NStepReplayBuffer)
+        assert replay.handle_timeout_termination and not replay.optimize_memory_usage
+        obs = np.zeros((1, *env.observation_space.shape), dtype=np.uint8)
+        for index in range(n_steps):
+            timeout = index == n_steps - 1
+            replay.add(
+                obs, np.full_like(obs, 41 + index), np.array([[0]]), np.array([index + 1.0]),
+                np.array([timeout]), [{"TimeLimit.truncated": timeout}],
+            )
+        # Select the oldest row in the single lane through the real SB3 sampler.
+        monkeypatch.setattr(np.random, "randint", lambda low, high, size: np.zeros(size, dtype=np.int64))
+        sampled = replay.sample(1)
+        assert sampled.dones.item() == 0
+        assert sampled.next_observations[0, 0, 0, 0].item() == 40 + n_steps
+        if n_steps == 3:
+            assert sampled.rewards.item() == 2.75
+            assert sampled.discounts.item() == 0.125
+        else:
+            assert sampled.rewards.item() == 1.0 and sampled.discounts is None
+    finally:
+        model.get_env().close()

@@ -54,3 +54,76 @@ def test_changed_checkpoint_is_rejected(tmp_path):
     checkpoint.write_bytes(b"changed")
     with pytest.raises(ValueError, match="digest"):
         checkpoint_for(tmp_path, info)
+
+
+@pytest.mark.parametrize(
+    "returncode,status,child_receipt",
+    [(0, "completed", True), (130, "interrupted", True), (130, "interrupted", False), (1, "failed", True)],
+)
+def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode, status, child_receipt):
+    import subprocess
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from atari_rl import __main__ as cli
+    from atari_rl.artifacts import digest
+
+    run_path = tmp_path / "run"
+    checkpoint = {"path": "checkpoint.zip", "sha256": hashlib.sha256(b"trained").hexdigest()}
+
+    def train(run, *_args, **_kwargs):
+        (run.path / checkpoint["path"]).write_bytes(b"trained")
+        run.phase("training", status="completed", decisions=64, checkpoint=checkpoint)
+
+    def launch(command, *, check):
+        assert command[1:4] == ["-m", "atari_rl", "evaluate"]
+        output = command[command.index("--output") + 1]
+        script = (
+            "import sys; from pathlib import Path; "
+            "Path(sys.argv[1]).write_text(sys.argv[2]) if sys.argv[2] else None; "
+            "sys.exit(int(sys.argv[3]))"
+        )
+        receipt = json.dumps({"status": status, "checkpoint": checkpoint}) if child_receipt else ""
+        return subprocess.run([sys.executable, "-c", script, output, receipt, str(returncode)], check=check)
+
+    monkeypatch.setattr(cli, "train_reference", train)
+    monkeypatch.setattr(cli, "subprocess", SimpleNamespace(run=launch, CalledProcessError=subprocess.CalledProcessError))
+    config = Path(__file__).resolve().parents[1] / "configs" / "assault.toml"
+    monkeypatch.setattr(sys, "argv", [
+        "atari_rl", "run", "--config", str(config), "--protocol", "legacy",
+        "--budget", "smoke", "--output", str(run_path),
+    ])
+    if returncode == 1:
+        with pytest.raises(subprocess.CalledProcessError) as caught:
+            cli.main()
+        assert caught.value.returncode == 1
+    else:
+        assert cli.main() == returncode
+
+    manifest = json.loads((run_path / "manifest.json").read_text())
+    assert manifest["status"] == manifest["evaluation"]["status"] == status
+    assert manifest["training"]["status"] == "completed"
+    assert manifest["training"]["checkpoint"] == checkpoint
+    assert digest(run_path / checkpoint["path"]) == checkpoint["sha256"]
+    output = run_path / manifest["evaluation"]["path"]
+    assert output.exists() == child_receipt
+    if returncode == 0:
+        assert manifest["evaluation"]["sha256"] == digest(output)
+    if returncode == 130:
+        assert "130" in manifest["reason"]["message"]
+
+
+def test_run_exit_keeps_primary_error_if_manifest_write_fails(tmp_path, monkeypatch):
+    original = FloatingPointError("nonfinite loss")
+
+    def fail_flush():
+        raise PermissionError("manifest write denied")
+
+    with pytest.raises(FloatingPointError) as caught:
+        with Run(tmp_path / "run", {}) as run:
+            run.phase("training", status="running")
+            monkeypatch.setattr(run, "flush", fail_flush)
+            raise original
+    assert caught.value is original
+    assert any("manifest write denied" in note for note in original.__notes__)

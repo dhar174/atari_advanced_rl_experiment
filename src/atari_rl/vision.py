@@ -14,6 +14,7 @@ from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from .attention_diagnostics import (
     MAX_BYTES, batch_tokens, capture_state, check_layout, render_attention, suspend_attention_capture, weight_bytes,
 )
+from .config import normalize_rnn_type
 from .coordinates import (
     DEFAULT_COORD_MODE, DEFAULT_COORD_NORMALIZE, DEFAULT_COORD_NUM_FREQ, describe_coordinate_encoding,
 )
@@ -388,14 +389,29 @@ class SimpleAttentionBlock(nn.Module):
         # Keep the no-weights dispatch unless this forward is selected.
         need_weights = legacy or selected is not None
         averaged = not legacy and (selected is None or not selected[2])
+        safe_mask = key_padding_mask
+        fully_masked = None
+        if (
+            key_padding_mask is not None
+            and key_padding_mask.ndim == x_norm.ndim - 1
+            and (key_padding_mask.dtype == torch.bool or key_padding_mask.is_floating_point())
+        ):
+            blocked = key_padding_mask if key_padding_mask.dtype == torch.bool else key_padding_mask.isneginf()
+            fully_masked = blocked.all(dim=-1)
+            # Give softmax finite inputs on empty rows, then discard their
+            # contributions. Masking only the result can leave NaN gradients.
+            safe_mask = key_padding_mask.masked_fill(fully_masked.unsqueeze(-1), 0)
         with attention_annotation(scale, self.mha, x_norm, key_padding_mask, need_weights, averaged):
             attn_out, attn_weights = self.mha(
-                x_norm, x_norm, x_norm, key_padding_mask=key_padding_mask,
+                x_norm, x_norm, x_norm, key_padding_mask=safe_mask,
                 need_weights=need_weights, average_attn_weights=averaged,
             )
+        if fully_masked is not None:
+            # Zero after the output projection, which may have a nonzero bias.
+            attn_out = attn_out.masked_fill(fully_masked[..., None, None], 0)
 
         if selected is not None:
-            capture.retain(selected, attn_weights, grid)
+            capture.retain(selected, attn_weights, grid, fully_masked=fully_masked)
         elif legacy:
             batch, tokens = batch_tokens(x_norm)
             shape = (batch, self.mha.num_heads, tokens, tokens)
@@ -404,8 +420,11 @@ class SimpleAttentionBlock(nn.Module):
                 attn_weights = attn_weights.unsqueeze(0)
             else:
                 check_layout(attn_weights, shape)
+            stored = attn_weights.detach().to(device='cpu', copy=True)
+            if fully_masked is not None:
+                stored.masked_fill_(fully_masked.reshape(batch, 1, 1, 1).to(device='cpu'), 0)
             self.attention_maps.clear()
-            self.attention_maps.append(attn_weights.detach().to(device='cpu', copy=True))
+            self.attention_maps.append(stored)
 
         x = x + attn_out
 
@@ -583,6 +602,7 @@ class AtariCNN_Final(nn.Module):
         d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
             d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
         )
+        rnn_type = normalize_rnn_type(rnn_type) if use_rnn else rnn_type
         super().__init__()
         dropout = resolve_model_dropout(dict(
             p_dropout=p_dropout, spatial_dropout=spatial_dropout, residual_dropout=residual_dropout,
@@ -651,14 +671,14 @@ class AtariCNN_Final(nn.Module):
             else:
                 self.register_buffer("h0", h0)
 
-            if self.rnn_type.upper() == "LSTM":
+            if self.rnn_type == "LSTM":
                 c0 = torch.zeros(1, 1, rnn_hidden_size)
                 if learnable_init:
                     self.c0 = nn.Parameter(c0)
                     # Optionally: nn.init.orthogonal_(self.c0)
                 else:
                       self.register_buffer("c0", c0)
-            if self.rnn_type.upper() == "LSTM":
+            if self.rnn_type == "LSTM":
 
                 self.rnn = nn.LSTM(
                     input_size=d_model, hidden_size=rnn_hidden_size, batch_first=True
@@ -666,7 +686,6 @@ class AtariCNN_Final(nn.Module):
 
 
             else:
-                # default to GRU
                 self.rnn = nn.GRU(
                     input_size=d_model, hidden_size=rnn_hidden_size, batch_first=True
                 )

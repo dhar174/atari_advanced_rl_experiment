@@ -36,6 +36,94 @@ def test_last_ale_repeat_has_only_current_frames(last_step, truncated):
     assert terminated == (not truncated) and cut == truncated
 
 
+_BOUNDARY_SPEC = {"noop_max": 0, "repeat": 4, "screen_size": 84}
+
+
+class AtariBoundary(gym.Env):
+    observation_space = gym.spaces.Box(0, 255, (2, 2, 3), np.uint8)
+    action_space = gym.spaces.Discrete(2)
+
+    def __init__(self, lives_after, terminated, truncated):
+        self.ale = self
+        self.lives_after = lives_after
+        self.terminated = terminated
+        self.truncated = truncated
+        self.reset_count = 0
+
+    def get_action_meanings(self):
+        return ["NOOP", "LEFT"]
+
+    def lives(self):
+        return self.remaining_lives
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        self.reset_count += 1
+        self.tick = 0
+        self.remaining_lives = 3
+        return np.full(self.observation_space.shape, 11 * self.reset_count, dtype=np.uint8), {}
+
+    def step(self, action):
+        self.tick += 1
+        if self.tick == 4:
+            self.remaining_lives = self.lives_after
+            final = np.full(self.observation_space.shape, 77, dtype=np.uint8)
+            return final, 1., self.terminated, self.truncated, {}
+        return np.full(self.observation_space.shape, 33, dtype=np.uint8), 0., False, False, {}
+
+
+@pytest.mark.parametrize(
+    "lives_after,terminated,truncated,bootstrap_stop,reset_count",
+    [
+        pytest.param(2, False, False, 1, 1, id="life-loss"),
+        pytest.param(3, False, True, 0, 2, id="timeout"),
+        pytest.param(2, False, True, 0, 2, id="life-loss-and-timeout"),
+        pytest.param(0, True, False, 1, 2, id="game-over"),
+        pytest.param(0, True, True, 1, 2, id="game-over-and-timeout"),
+    ],
+)
+def test_atari_training_boundary_replay_mask(lives_after, terminated, truncated, bootstrap_stop, reset_count):
+    from stable_baselines3 import DQN
+    from stable_baselines3.common.vec_env import DummyVecEnv, VecFrameStack, VecTransposeImage
+
+    from atari_rl.protocol import ReferenceAtariWrapper
+
+    raw = AtariBoundary(lives_after, terminated, truncated)
+    vector = DummyVecEnv([lambda: ReferenceAtariWrapper(raw, spec=_BOUNDARY_SPEC, training=True)])
+    env = VecTransposeImage(VecFrameStack(vector, n_stack=4, channels_order="last"))
+    try:
+        model = DQN(
+            "MlpPolicy", env, learning_starts=2, train_freq=1, buffer_size=2,
+            policy_kwargs={"net_arch": []}, seed=7, device="cpu",
+        )
+        model.learn(total_timesteps=1)
+
+        replay = model.replay_buffer
+        assert replay.size() == 1
+        assert replay.dones[0, 0] == 1
+        assert replay.timeouts[0, 0] == (truncated and not terminated)
+        transition = replay.sample(1)
+        assert transition.dones.item() == bootstrap_stop
+        assert transition.next_observations[0, :, 0, 0].tolist() == [0, 0, 11, 77]
+        assert raw.reset_count == reset_count
+    finally:
+        env.close()
+
+
+def test_atari_evaluation_continues_after_nonfinal_life_loss():
+    from atari_rl.protocol import ReferenceAtariWrapper
+
+    raw = AtariBoundary(lives_after=2, terminated=False, truncated=False)
+    env = ReferenceAtariWrapper(raw, spec=_BOUNDARY_SPEC, training=False)
+    try:
+        env.reset()
+        _, _, terminated, truncated, _ = env.step(0)
+        assert raw.lives() == 2
+        assert not terminated and not truncated
+    finally:
+        env.close()
+
+
 def test_start_vocabulary_and_observed_ratios():
     from atari_rl.artifacts import StartKind
     from atari_rl.training import update_statistics

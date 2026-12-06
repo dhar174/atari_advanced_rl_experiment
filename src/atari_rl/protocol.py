@@ -35,6 +35,20 @@ class ActionRepeat(gym.Wrapper):
         return pooled, score, terminated, truncated, info
 
 
+class TimeoutAwareEpisodicLifeEnv(EpisodicLifeEnv):
+    """Segment training on life loss while preserving real episode boundaries."""
+
+    def step(self, action: int):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        self.was_real_done = terminated or truncated
+        lives = self.env.unwrapped.ale.lives()
+        # SB3 replay bootstraps a timeout only if termination is false.
+        if not truncated and 0 < lives < self.lives:
+            terminated = True
+        self.lives = lives
+        return obs, reward, terminated, truncated, info
+
+
 class ReferenceAtariWrapper(gym.Wrapper):
     """Keep the SB3 wrapper order with timeout-safe pooling in both phases."""
 
@@ -43,7 +57,7 @@ class ReferenceAtariWrapper(gym.Wrapper):
             env = NoopResetEnv(env, noop_max=spec["noop_max"])
         env = ActionRepeat(env, skip=spec["repeat"])
         if training:
-            env = EpisodicLifeEnv(env)
+            env = TimeoutAwareEpisodicLifeEnv(env)
         if "FIRE" in env.unwrapped.get_action_meanings():
             env = FireResetEnv(env)
         size = spec["screen_size"]
@@ -90,7 +104,7 @@ def make_env(spec: dict, *, training: bool, env_seed: int, action_seed: int, obs
             "max_ale_frames": ale.getInt("max_num_frames_per_episode"),
             "full_action_space": len(actions) == len(ale.getLegalActionSet()),
             "gym_time_limit": scalar.spec.max_episode_steps,
-            "life_loss_terminal": "EpisodicLifeEnv" in layers,
+            "life_loss_terminal": any(isinstance(layer, EpisodicLifeEnv) for layer in layers.values()),
             "clip_reward": "ClipRewardEnv" in layers,
             "fire_reset": "FireResetEnv" in layers,
             "max_pool_frames": 2,

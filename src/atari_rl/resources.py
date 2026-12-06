@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from itertools import chain
 from pathlib import Path
 import re
+import sys
 
 import numpy as np
 from stable_baselines3.common.buffers import ReplayBuffer
@@ -129,23 +130,28 @@ class MemoryBackend:
             "MemAvailable": "host.available_bytes", "MemTotal": "host.total_bytes",
         }))
         headroom = {}
+        expected = {"host_memavailable_percent"} if sys.platform == "linux" else set()
         if metrics.get("host.total_bytes") and "host.available_bytes" in metrics:
             headroom["host_memavailable_percent"] = _free_percent(
                 metrics["host.available_bytes"], metrics["host.total_bytes"],
             )
         for path in self.cgroups:
             limit = _number(self._read(path / "memory.max"))
-            if not limit:
+            if limit is None:
+                continue
+            name = f"cgroup:{path}"
+            expected.add(name)
+            if limit == 0:
                 continue
             current = _number(self._read(path / "memory.current"))
             if current is not None:
-                name = f"cgroup:{path}"
                 metrics[f"{name}.current_bytes"] = current
                 metrics[f"{name}.limit_bytes"] = limit
                 headroom[name] = _free_percent(limit - current, limit)
 
         cuda_status = "not_applicable"
         if self.device.type == "cuda":
+            expected.add("cuda_driver_free_percent")
             cuda_metrics = {}
             for key, method in zip(CUDA_METRICS[:4], (
                 self.cuda.memory_allocated, self.cuda.memory_reserved,
@@ -167,7 +173,8 @@ class MemoryBackend:
             cuda_status = "measured" if len(cuda_metrics) == len(CUDA_METRICS) else (
                 "partial" if cuda_metrics else "unavailable"
             )
-        return {"metrics": metrics, "headroom": headroom, "cuda_status": cuda_status}
+        return {"metrics": metrics, "headroom": headroom, "cuda_status": cuda_status,
+                "expected_headroom_budgets": sorted(expected | headroom.keys())}
 
 
 def tensor_storage(tensors):
@@ -256,6 +263,7 @@ class ResourceTelemetry:
         self.target = min_headroom_percent
         self.backend = backend if backend is not None else MemoryBackend()
         self.phases = {}
+        self.expected_headroom_budgets = set()
         self.models = {}
         self.optimizer = {}
         self.replay = {}
@@ -292,6 +300,7 @@ class ResourceTelemetry:
         phase_data["samples"] += 1
         _aggregate(metrics, phase_data["metrics"])
         _aggregate(snapshot["headroom"], phase_data["headroom"])
+        self.expected_headroom_budgets.update(snapshot.get("expected_headroom_budgets", snapshot["headroom"]))
         if stage is not None:
             data = phase_data["stages"].setdefault(stage, {}).setdefault(boundary, {"samples": 0, "metrics": {}})
             data["samples"] += 1
@@ -333,13 +342,14 @@ class ResourceTelemetry:
             budgets[name] = {"minimum_percent": values["min"], "samples": values["samples"],
                              "expected_samples": expected_samples, "status": status}
 
-        missing_budgets = sorted({key for data in self.phases.values() for key in data["headroom"]} - budgets.keys())
-        budget_statuses = {entry["status"] for entry in budgets.values()}
+        missing_budgets = sorted(self.expected_headroom_budgets - budgets.keys())
+        partially_sampled = any(entry["samples"] < expected_samples for entry in budgets.values())
+        coverage_complete = bool(budgets) and not missing_budgets and not partially_sampled
         if not budgets:
             headroom_status = "unavailable"
-        elif "below_target" in budget_statuses:
+        elif any(entry["minimum_percent"] < self.target for entry in budgets.values()):
             headroom_status = "below_target"
-        elif "insufficient_coverage" in budget_statuses:
+        elif partially_sampled:
             headroom_status = "insufficient_coverage"
         else:
             headroom_status = "partial" if missing_budgets else "met"
@@ -364,6 +374,7 @@ class ResourceTelemetry:
             "steady_state_headroom": {
                 "target_percent": self.target, "comparison": "minimum_observed_by_budget",
                 "budgets": budgets, "unavailable_budgets": missing_budgets,
+                "expected_samples": expected_samples, "coverage_complete": coverage_complete,
                 "status": headroom_status,
             },
             "phases": self.phases,

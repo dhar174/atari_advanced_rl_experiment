@@ -8,11 +8,14 @@ from time import perf_counter_ns
 import numpy as np
 from stable_baselines3 import DQN
 from stable_baselines3.common.save_util import load_from_zip_file
-from stable_baselines3.common.utils import polyak_update
+from stable_baselines3.common.utils import check_for_correct_spaces, polyak_update
 from stable_baselines3.common.vec_env import VecEnv
 import torch
 
-from .artifacts import atomic_json, checkpoint_for, module_identity, now, runtime_identity
+from .artifacts import (
+    atomic_json, checkpoint_for, cleanup_on_exit, error_reason, module_identity, now,
+    preserve_primary_error, runtime_identity,
+)
 from .attention_diagnostics import EvaluationAttention
 from .config import resolve_dqn_image_preprocessing
 from .coordinates import CoordinateEncoding, describe_coordinate_encoding, resolve_model_coordinates
@@ -285,6 +288,42 @@ def _load_checkpoint_with_widths(path: Path, manifest: dict) -> tuple[DQN, dict]
     return model, observed
 
 
+def _checkpoint_training_counts(model: DQN, training: dict) -> dict:
+    """Return verified manifest counts, with nulls for fields older manifests omitted."""
+    verified = {}
+    for field, label, saved in (
+        ("decisions", "training decisions", model.num_timesteps),
+        ("optimizer_updates", "optimizer updates", model._n_updates),
+    ):
+        if field not in training:
+            verified[field] = None
+            continue
+        declared = training[field]
+        if type(declared) is not int or declared < 1:
+            raise ValueError(f"manifest {label} must be a positive integer")
+        if type(saved) is not int or saved != declared:
+            raise ValueError(f"checkpoint {label} do not match the manifest: saved {saved!r}, declared {declared}")
+        verified[field] = saved
+    return verified
+
+
+def _verify_action_meanings(model: DQN, training: dict, effective: dict) -> str:
+    """Check both sources when available and report the strongest matched source."""
+    training_protocol = training.get("protocol", {})
+    sources = (
+        ("training_manifest", training_protocol, "actions"),
+        ("checkpoint", vars(model), "atari_action_meanings"),
+    )
+    verified = "unverified"
+    for source, metadata, key in sources:
+        if key in metadata:
+            meanings = metadata[key]
+            if not isinstance(meanings, list) or meanings != effective.get("actions"):
+                raise ValueError(f"{source.replace('_', ' ')} ordered action meanings do not match evaluation")
+            verified = source
+    return verified
+
+
 def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str,
                         attention: EvaluationAttention | None = None) -> dict:
     if output.exists():
@@ -299,6 +338,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
     manifest = json.loads((run_dir / "manifest.json").read_text())
     if manifest["schema_version"] != 1 or manifest["training"]["status"] != "completed":
         raise ValueError("evaluation requires a completed v1 reference checkpoint")
+    training = manifest["training"]
     start = now()
     record = {
         "schema_version": 1, "run_id": manifest["run_id"], "action_mode": mode,
@@ -306,7 +346,7 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         "evaluator_source": {"modules": module_identity()},
     }
     try:
-        checkpoint = manifest["training"]["checkpoint"]
+        checkpoint = training["checkpoint"]
         seeds = manifest["seeds"]
         preprocessing = resolve_dqn_image_preprocessing(manifest["config"].get("image_preprocessing"))
         record.update(checkpoint=checkpoint, seeds={k: v for k, v in seeds.items() if k.startswith("eval_")},
@@ -325,17 +365,20 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         record["se_capacity"] = checkpoint_se_capacity(model, manifest["config"])
         record["initialization"] = {"profile": checkpoint_initialization_profile(model, manifest["config"])}
         dropout = reference_model_dropout(model, manifest["config"])
-        training = manifest["training"]
         if ("dropout" in training
                 and json.dumps(training["dropout"], sort_keys=True) != json.dumps(dropout, sort_keys=True)):
             raise ValueError("manifest training dropout does not match the restored checkpoint")
         record["dropout"] = dropout
+        identity = _checkpoint_training_counts(model, training)
         seed_process(seeds, "eval")
         model.action_space.seed(seeds["eval_policy_action"])
         env, effective, ale = make_env(manifest["config"]["protocol"], training=False, env_seed=seeds["eval_env"],
                                        action_seed=seeds["eval_action"], observation_seed=seeds["eval_observation"])
-        try:
+        with cleanup_on_exit("close evaluation environment", env.close):
             record["protocol"] = effective
+            check_for_correct_spaces(env, model.observation_space, model.action_space)
+            identity["action_meanings_source"] = _verify_action_meanings(model, training, effective)
+            record["checkpoint_identity"] = identity
             frames = ale_counter(ale)
             rollout_start = perf_counter_ns()
             results = collect_episodes(env, model, episodes=episodes, seed=seeds["eval_env"],
@@ -348,12 +391,10 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
                                     evaluation_snapshot(decisions, rollout_frames), rollout_ns)
             record["counters"] = counter_contract({"evaluation": window}, effective,
                                                  lanes=getattr(env, "num_envs", 1))
-        finally:
-            env.close()
         if attention is not None:
             record['attention'] = attention.write(model, branches, output, dict(
                 run_id=record['run_id'], checkpoint=checkpoint,
-                checkpoint_training_decisions=training['decisions'],
+                checkpoint_training_decisions=identity['decisions'],
                 environment=effective['env_id'], protocol=record['phase_protocol'],
                 evaluation_seeds=record['seeds'], action_mode=mode,
             ))
@@ -363,8 +404,9 @@ def evaluate_checkpoint(run_dir: Path, output: Path, *, episodes: int, mode: str
         )
     except BaseException as error:
         record.update(status="interrupted" if isinstance(error, KeyboardInterrupt) else "failed",
-                      reason={"type": type(error).__name__, "message": str(error)}, ended_at=now())
-        atomic_json(output, record, replace=False)
+                      reason=error_reason(error), ended_at=now())
+        with preserve_primary_error("write failed evaluation receipt", error):
+            atomic_json(output, record, replace=False)
         raise
     finally:
         if attention is not None:

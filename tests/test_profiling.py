@@ -481,3 +481,46 @@ def test_failed_operator_publication_still_marks_execution_instrumented(tmp_path
     data = json.loads((path / 'operators.json').read_text())
     assert data['trace'] is None and data['interval']['status'] == 'failed'
     assert profile['timing']['operator_instrumented']
+
+
+@pytest.mark.parametrize("learner_fails", [True, False])
+def test_training_cleanup_preserves_first_error_and_attempts_both_closes(tmp_path, monkeypatch, learner_fails):
+    from atari_rl import training
+
+    config = toy_config()
+    closes = []
+    env = Images()
+    learner_error = FloatingPointError("learner failed")
+    logger_error = OSError("training logger close failed")
+
+    def fail_learn(*_args, **_kwargs):
+        raise learner_error
+
+    def close_logger(_logger):
+        closes.append("logger")
+        raise logger_error
+
+    def close_env():
+        closes.append("environment")
+        raise PermissionError("training environment close failed")
+
+    monkeypatch.setattr(training, "make_env", lambda *_a, **_kw: (env, config["protocol"], None))
+    monkeypatch.setattr(env, "close", close_env)
+    monkeypatch.setattr(LossLogger, "close", close_logger)
+    if learner_fails:
+        monkeypatch.setattr(training.DQN, "learn", fail_learn)
+
+    primary = learner_error if learner_fails else logger_error
+    path = tmp_path / "failed-run"
+    with pytest.raises(type(primary)) as caught:
+        with Run(path, {"config": config}) as run:
+            train_reference(run, config, seeds_for(42))
+    assert caught.value is primary
+    assert closes == ["logger", "environment"]
+    notes = primary.__notes__
+    assert any("environment close failed" in note for note in notes)
+    if learner_fails:
+        assert any("logger close failed" in note for note in notes)
+    manifest = json.loads((path / "manifest.json").read_text())
+    assert manifest["status"] == manifest["training"]["status"] == "failed"
+    assert manifest["reason"] == {"type": type(primary).__name__, "message": str(primary), "notes": notes}

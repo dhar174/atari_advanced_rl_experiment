@@ -10,7 +10,7 @@ from time import perf_counter_ns
 
 import torch
 
-from .artifacts import atomic_json, digest
+from .artifacts import atomic_json, digest, preserve_primary_error
 
 
 MAX_JSON_BYTES = 2 * 1024 ** 2
@@ -149,13 +149,12 @@ class OperatorRecorder:
             self.active = True
         except BaseException as error:
             try:
-                # Kineto can start before native __enter__ finishes writing
-                # metadata. In that case the matching native exit is ours.
-                if native_started or torch.autograd._profiler_enabled():
-                    self.started_trace = True
-                    self.profiler.__exit__(type(error), error, error.__traceback__)
-            except BaseException as close_error:
-                error.add_note(f'could not close partially started operator profiler: {close_error}')
+                with preserve_primary_error('finish partially started operator profiler', error):
+                    # Native entry can activate Kineto before writing metadata.
+                    if native_started or torch.autograd._profiler_enabled():
+                        self.started_trace = True
+                        for action, failure in self._close_owned_trace(type(error), error, error.__traceback__):
+                            error.add_note(f'could not {action}: {failure}')
             finally:
                 if self.token is not None:
                     _ACTIVE.reset(self.token)
@@ -163,6 +162,22 @@ class OperatorRecorder:
                 self.active = False
             raise
         return self
+
+    def _close_owned_trace(self, exc_type, error, tb):
+        failures = []
+        try:
+            self.profiler.__exit__(exc_type, error, tb)
+        except BaseException as close_error:
+            failures.append(('close native operator profile', close_error))
+            # A native close may fail before it stops. Retry only this owned trace.
+            try:
+                if torch.autograd._profiler_enabled():
+                    self.profiler.stop()
+            except BaseException as stop_error:
+                failures.append(('stop native operator profile after close failed', stop_error))
+            finally:
+                self.profiler = None
+        return failures
 
     def __exit__(self, exc_type, error, tb):
         failures = []
@@ -172,19 +187,7 @@ class OperatorRecorder:
             except BaseException as clock_error:
                 self.wall_ns = None
                 failures.append(('read closing operator clock', clock_error))
-            try:
-                self.profiler.__exit__(exc_type, error, tb)
-            except BaseException as close_error:
-                failures.append(('close native operator profile', close_error))
-                # A native close may itself be interrupted before it stops.
-                # Retry just the stop of this owned trace if still enabled.
-                try:
-                    if torch.autograd._profiler_enabled():
-                        self.profiler.stop()
-                except BaseException as stop_error:
-                    failures.append(('stop native operator profile after close failed', stop_error))
-                finally:
-                    self.profiler = None
+            failures.extend(self._close_owned_trace(exc_type, error, tb))
         finally:
             try:
                 _ACTIVE.reset(self.token)
