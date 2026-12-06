@@ -1,0 +1,29 @@
+============================= test session starts ==============================
+platform linux -- Python 3.11.17, pytest-9.1.1, pluggy-1.7.0
+rootdir: /workspace/scratch/atari-review-02690c5/checkout
+configfile: pyproject.toml
+testpaths: tests
+collected 421 items / 12 deselected / 409 selected
+
+tests/test_attention_diagnostics.py ............                         [  2%]
+tests/test_coordinate_encoding.py ...................................... [ 12%]
+...................                                                      [ 16%]
+tests/test_counters.py ......                                            [ 18%]
+tests/test_dropout_roles.py ......................................       [ 27%]
+tests/test_evaluation.py .....                                           [ 28%]
+tests/test_gate1.py ........                                             [ 30%]
+tests/test_initialization.py ..........................                  [ 37%]
+tests/test_lifecycle.py .....                                            [ 38%]
+tests/test_model_widths.py ..........................................    [ 48%]
+tests/test_operators.py ..................s                              [ 53%]
+tests/test_optional_initializers.py .....................                [ 58%]
+tests/test_preprocessing.py ............................                 [ 65%]
+tests/test_profiling.py ...........................                      [ 71%]
+tests/test_recurrent_state.py .......................................... [ 82%]
+......                                                                   [ 83%]
+tests/test_reference.py ...                                              [ 84%]
+tests/test_resource_telemetry.py ..........s.....                        [ 88%]
+tests/test_review_regressions.py ................                        [ 92%]
+tests/test_se_capacity.py ................................               [100%]
+
+================ 407 passed, 2 skipped, 12 deselected in 45.33s ================

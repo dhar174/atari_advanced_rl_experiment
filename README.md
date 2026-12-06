@@ -12,6 +12,8 @@ P1 is complete only when each inventoried mode has passing evidence and the full
 
 Start with the [roadmap](reports/00_REVIEW_AND_PRIORITIES.md), [architecture specification](reports/03_ARCHITECTURE_SPEC_AND_ADRS.md), and [acceptance gates](reports/04_EXPERIMENTS_AND_ACCEPTANCE.md).
 
+The [12-specialist repository review](reports/repository-review-02690c5/README.md) includes prioritized findings, a coverage ledger, and verified test and smoke-run evidence.
+
 ## Run the Assault reference
 
 On Linux x86-64, install [uv](https://docs.astral.sh/uv/) and use the checked-in Python version and dependency lock.

@@ -1,0 +1,537 @@
+{
+  "algorithm": "stable_baselines3.dqn.dqn.DQN",
+  "config": {
+    "budget": {
+      "buffer_size": 512,
+      "decisions": 64,
+      "learning_starts": 32
+    },
+    "budget_name": "smoke",
+    "coordinate_encoding": {
+      "mode": "sinusoidal",
+      "normalize": true,
+      "num_freq": 4,
+      "position_channels": 16
+    },
+    "dqn": {
+      "batch_size": 32,
+      "exploration_final_eps": 0.01,
+      "exploration_fraction": 0.1,
+      "exploration_initial_eps": 1.0,
+      "gamma": 0.99,
+      "gradient_steps": 1,
+      "learning_rate": 0.0001,
+      "max_grad_norm": 10,
+      "n_steps": 1,
+      "optimize_memory_usage": false,
+      "target_update_interval": 1000,
+      "tau": 1.0,
+      "train_freq": 4
+    },
+    "dropout": {
+      "attention_dropout": 0.1,
+      "attention_mlp_dropout": 0.1,
+      "coord_mlp_dropout": null,
+      "residual_dropout": 0.1,
+      "spatial_dropout": 0.0
+    },
+    "image_preprocessing": {
+      "encoder_input_encoding": "unit_float32",
+      "owner": "sb3",
+      "source_encoding": "raw_uint8"
+    },
+    "model": {
+      "coord_mode": "sinusoidal",
+      "coord_normalize": true,
+      "coord_num_freq": 4,
+      "d_model": 512,
+      "features_dim": 512,
+      "ff_dim": 512,
+      "init_profile": "role_aware",
+      "num_heads": 8,
+      "p_dropout": 0.1,
+      "se_mode": "expanded",
+      "use_rnn": false
+    },
+    "protocol": {
+      "env_id": "ALE/Assault-v5",
+      "frame_stack": 4,
+      "frameskip": 1,
+      "full_action_space": false,
+      "max_ale_frames": 108000,
+      "noop_max": 30,
+      "repeat": 4,
+      "rom_sha256": "d32ca4dd9e849af7b776bc73bf464468839ddab66d7e6efacf877fe6eb841dc2",
+      "screen_size": 84,
+      "sticky_probability": 0.25
+    },
+    "protocol_name": "modern",
+    "schema_version": 1,
+    "se_capacity": {
+      "blocks": [
+        {
+          "channels": 48,
+          "hidden_channels": 768,
+          "name": "block1",
+          "parameter_count": 74544
+        },
+        {
+          "channels": 64,
+          "hidden_channels": 1024,
+          "name": "block2",
+          "parameter_count": 132160
+        },
+        {
+          "channels": 64,
+          "hidden_channels": 1024,
+          "name": "block3",
+          "parameter_count": 132160
+        }
+      ],
+      "mode": "expanded",
+      "reduction_ratio": null,
+      "total_parameter_count": 338864
+    }
+  },
+  "ended_at": "2026-12-06T04:15:40.060132+00:00",
+  "evaluation": {
+    "path": "evaluation.json",
+    "sha256": "ab008d1bd81e2434b4b1b1b6a28c8cc37df7510f4cb8f0de88b6e52a0f7e0db0",
+    "status": "completed"
+  },
+  "extractor": "atari_rl.vision.SB3AtariCNN_Final",
+  "reason": null,
+  "root_seed": 42,
+  "run_id": "gate0-modern-1",
+  "runtime": {
+    "compile": false,
+    "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "cuda_available": false,
+    "cuda_runtime": null,
+    "device": "cpu",
+    "logical_cpu_count": 5,
+    "packages": {
+      "Farama-Notifications": "0.0.6",
+      "Jinja2": "3.1.6",
+      "MarkupSafe": "3.0.4",
+      "Pygments": "2.21.0",
+      "ale-py": "0.10.2",
+      "atari-advanced-rl-experiment": "0.1.0",
+      "cloudpickle": "3.1.3",
+      "contourpy": "1.3.3",
+      "cycler": "0.12.1",
+      "filelock": "4.3.1",
+      "fonttools": "4.69.1",
+      "fsspec": "2026.9.0",
+      "gymnasium": "1.2.3",
+      "iniconfig": "2.3.1",
+      "kiwisolver": "1.5.1",
+      "matplotlib": "3.11.2",
+      "mpmath": "1.3.0",
+      "networkx": "3.6.1",
+      "numpy": "2.4.6",
+      "opencv-python": "5.0.0.93",
+      "packaging": "26.4",
+      "pandas": "3.1.1",
+      "pillow": "13.0.0",
+      "pluggy": "1.7.0",
+      "pyparsing": "3.3.3",
+      "pytest": "9.1.1",
+      "python-dateutil": "4.0.0",
+      "sb3_contrib": "2.7.1",
+      "stable_baselines3": "2.7.1",
+      "sympy": "1.13.1",
+      "torch": "2.5.1+cpu",
+      "typing_extensions": "4.16.0",
+      "tzdata": "2026.6"
+    },
+    "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "precision": "float32",
+    "python": "3.11.17",
+    "torch_threads": 2
+  },
+  "schema_version": 1,
+  "seeds": {
+    "eval_action": 2354911195,
+    "eval_env": 3816430839,
+    "eval_numpy": 4242572341,
+    "eval_observation": 2539099086,
+    "eval_policy_action": 175163085,
+    "eval_python": 892800991,
+    "eval_torch": 2515609859,
+    "train_action": 654984016,
+    "train_env": 2608112925,
+    "train_numpy": 3464785749,
+    "train_observation": 2709455097,
+    "train_python": 3505402928,
+    "train_torch": 2901794618
+  },
+  "source": {
+    "config_path": "/workspace/scratch/atari-review-02690c5/checkout/configs/assault.toml",
+    "config_sha256": "07840d7bd9ab5b638ced9f23404d2fb86d92bbeb4725a66b16f3101a14245b96",
+    "git_dirty": false,
+    "git_sha": "02690c50b49d859f55e6b7d581b4bad915d214a5",
+    "lock_sha256": "6327f15eca76d1844f5ecbf462cef044cb3580dde3f0a2bc218b112e63e47d54",
+    "modules": {
+      "__init__.py": "123dfdf5d6d4febec95a11a40e2085c6eb13520f892d62d57b97d356aabf8983",
+      "__main__.py": "d8e3b2f2ad938491982b264fe96c83f792e9e348b7e1b6f2f19a70119d4d4568",
+      "artifacts.py": "526372adc0cdfeabca7230d5994de873cddbeaf40422bdd790620d9751726cef",
+      "attention_diagnostics.py": "3aabd8377f7fad8f91ddfa012cabc6aee737ff1daa13f6536db04c97f3bee6a1",
+      "config.py": "494788eca4e73e541f018e2b0f6cb9d0a6a5dd5fa73cce3fa6b8fcfb951f6868",
+      "coordinates.py": "740d7fb29c0fd76eab08d584e40679281919572a1e306e62383cb79afb0bf465",
+      "counters.py": "372e9dd3a3bca9908a5ad9f4b9d87fa38bbc26f6e12f0ab7111db9e1d3ca57f9",
+      "dropout.py": "7357cda4fcfa208437bf80ee04a61c93c51924fb573d6ba50fbd7c9624b94dd2",
+      "evaluation.py": "e38204178b6ed7e3f3fa41be969df42f05523c8ca3667813f416413b344e1833",
+      "init_profiles.py": "027fecafb86bf2f04cbeba89e1171a0329ce6096edb6bcf76467dd494b0879e0",
+      "initialization.py": "8086b6c396c5a6ec7a0a615d05f0d716ad3d94f84d298ceb8e38c0b8a14259d5",
+      "model_widths.py": "0ff21329b20c801155235449527cc52e2af9669ef9ccc2342d346de508e37efc",
+      "operators.py": "b91812e8857258eb322fd9aff28ceaae593ec97f4cd5c77e45095307eac27d10",
+      "preprocessing.py": "75426153143a449a98af106339ba71f598ee2eaacf91eb2a1f85c7d04f7c9197",
+      "profiling.py": "4004f2ae2af67fa92c7ce2b819afac280eb0dc27f27a4137f3aae6601454976d",
+      "protocol.py": "b9edc0896362e69ee91e679d14fdf8d3748f1e8843b5d0f8d7137d63537e9913",
+      "resources.py": "ea3d6e73611d8033d24323d37716e02e228ca65a22e325ca347685a01640a248",
+      "se_capacity.py": "79841148e88ae4b97be8a02354de0d11e20dc971b15c36cbe912bf4a364f739e",
+      "training.py": "76b6b30305f932cb6986d522e527b0ea7a6aef5765d8cc78ff327d86bc0e13f1",
+      "vision.py": "bdb373edb790cd643d08b42ca0328206671048a203af61c5351febe34292a1c5"
+    },
+    "notebook_sha256": "b675160ef42cbc38bb6bf77fc7b899eb21a8fc27f293d2d3720a40cd08688a31"
+  },
+  "start_kind": "fresh",
+  "started_at": "2026-12-06T04:13:37.080033+00:00",
+  "status": "completed",
+  "tensorboard": false,
+  "training": {
+    "ale_frames": 278,
+    "ale_frames_include_reset_work": true,
+    "checkpoint": {
+      "path": "checkpoint.zip",
+      "sha256": "0de50195776a52714cece03688d9bbff33dca0014ec02105cde7593cdd1ddf5a"
+    },
+    "counters": {
+      "counter_schema_version": 1,
+      "emulator_frames": {
+        "includes_reset_work": true,
+        "protocol": {
+          "env_id": "ALE/Assault-v5",
+          "fire_reset": true,
+          "frameskip": 1,
+          "max_ale_frames": 108000,
+          "noop_max": 30,
+          "repeat": 4
+        },
+        "source": "ale_lifetime_frame_number"
+      },
+      "environment_count": 1,
+      "learner": {
+        "batch_size": 32,
+        "burn_in_length": null,
+        "configured_gradient_steps": 1,
+        "gradient_steps_mode": "fixed",
+        "gradient_steps_per_rollout": 1,
+        "optimizer_source": "optimizer_step_post_hook",
+        "sample_source": "derived_completed_updates_times_pinned_fixed_batch",
+        "sequence_unroll": null,
+        "train_freq_vector_steps": 4,
+        "valid_position_unit": "one_per_dense_row_or_unmasked_position_not_per_head"
+      },
+      "windows": {
+        "whole_training": {
+          "counts": {
+            "burn_in_positions": 0,
+            "emulator_frames": 278,
+            "evaluation_decisions": null,
+            "optimizer_updates": 8,
+            "real_agent_decisions": 64,
+            "sampled_transitions": 256,
+            "sampled_valid_learning_positions": 256,
+            "vector_steps": 64
+          },
+          "end_counts": {
+            "burn_in_positions": 0,
+            "emulator_frames": 278,
+            "evaluation_decisions": null,
+            "optimizer_updates": 8,
+            "real_agent_decisions": 64,
+            "sampled_transitions": 256,
+            "sampled_valid_learning_positions": 256,
+            "vector_steps": 64
+          },
+          "rate_unavailability": {
+            "evaluation_decisions_per_second": "counter_unavailable_or_not_applicable"
+          },
+          "rates": {
+            "burn_in_positions_per_second": 0.0,
+            "emulator_frames_per_second": 14.450018359065394,
+            "evaluation_decisions_per_second": null,
+            "optimizer_updates_per_real_decision": 0.125,
+            "optimizer_updates_per_second": 0.415827866447925,
+            "real_agent_decisions_per_second": 3.3266229315834,
+            "sampled_transitions_per_real_decision": 4.0,
+            "sampled_transitions_per_second": 13.3064917263336,
+            "sampled_valid_learning_positions_per_real_decision": 4.0,
+            "sampled_valid_learning_positions_per_second": 13.3064917263336,
+            "vector_steps_per_second": 3.3266229315834
+          },
+          "start_counts": {
+            "burn_in_positions": 0,
+            "emulator_frames": 0,
+            "evaluation_decisions": null,
+            "optimizer_updates": 0,
+            "real_agent_decisions": 0,
+            "sampled_transitions": 0,
+            "sampled_valid_learning_positions": 0,
+            "vector_steps": 0
+          },
+          "status": "completed",
+          "wall_ns": 19238729882
+        }
+      }
+    },
+    "decisions": 64,
+    "dropout": {
+      "attention_dropout": 0.1,
+      "attention_mlp_dropout": 0.1,
+      "coord_mlp_dropout": null,
+      "residual_dropout": 0.1,
+      "spatial_dropout": 0.0
+    },
+    "initialization": {
+      "gates": {
+        "block1.gconv1.film_gamma": {
+          "count": 57600,
+          "max": 0.9282911419868469,
+          "mean": 0.487498939037323,
+          "min": 0.07592330127954483,
+          "saturation_fraction": 0.0,
+          "std": 0.1304115504026413
+        },
+        "block1.gconv2.film_gamma": {
+          "count": 57600,
+          "max": 0.937843918800354,
+          "mean": 0.5038073062896729,
+          "min": 0.06920120865106583,
+          "saturation_fraction": 0.0,
+          "std": 0.12955650687217712
+        },
+        "block1.se.fc2": {
+          "count": 144,
+          "max": 0.7770301699638367,
+          "mean": 0.47118282318115234,
+          "min": 0.19135549664497375,
+          "saturation_fraction": 0.0,
+          "std": 0.12175334990024567
+        },
+        "block2.gconv1.film_gamma": {
+          "count": 19200,
+          "max": 0.9597101807594299,
+          "mean": 0.5103021264076233,
+          "min": 0.11550632119178772,
+          "saturation_fraction": 0.0,
+          "std": 0.11958378553390503
+        },
+        "block2.gconv2.film_gamma": {
+          "count": 19200,
+          "max": 0.9621455073356628,
+          "mean": 0.48967888951301575,
+          "min": 0.03454677760601044,
+          "saturation_fraction": 0.0,
+          "std": 0.13768824934959412
+        },
+        "block2.se.fc2": {
+          "count": 192,
+          "max": 0.8528432250022888,
+          "mean": 0.48165082931518555,
+          "min": 0.17979882657527924,
+          "saturation_fraction": 0.0,
+          "std": 0.13456115126609802
+        },
+        "block3.gconv1.film_gamma": {
+          "count": 19200,
+          "max": 0.972101628780365,
+          "mean": 0.5004270076751709,
+          "min": 0.06983029842376709,
+          "saturation_fraction": 0.0,
+          "std": 0.14986543357372284
+        },
+        "block3.gconv2.film_gamma": {
+          "count": 19200,
+          "max": 0.9642295241355896,
+          "mean": 0.5054712891578674,
+          "min": 0.0633736327290535,
+          "saturation_fraction": 0.0,
+          "std": 0.1308513581752777
+        },
+        "block3.se.fc2": {
+          "count": 192,
+          "max": 0.8424311280250549,
+          "mean": 0.5026493072509766,
+          "min": 0.11926097422838211,
+          "saturation_fraction": 0.0,
+          "std": 0.15016134083271027
+        }
+      },
+      "input_batch": 3,
+      "parameters": {
+        "attention_block.attn_small.mha.out_proj.weight": {
+          "count": 262144,
+          "max": 0.19816572964191437,
+          "mean": 7.360807649092749e-05,
+          "min": -0.22064955532550812,
+          "std": 0.04428247734904289
+        },
+        "block1.gconv1.film_beta.weight": {
+          "count": 2304,
+          "max": 0.4829087257385254,
+          "mean": -0.0034895879216492176,
+          "min": -0.5185908675193787,
+          "std": 0.14747348427772522
+        },
+        "block1.gconv1.film_gamma.weight": {
+          "count": 2304,
+          "max": 0.4563738703727722,
+          "mean": -0.004734158515930176,
+          "min": -0.48768526315689087,
+          "std": 0.14388056099414825
+        },
+        "block1.se.fc2.weight": {
+          "count": 36864,
+          "max": 0.20521026849746704,
+          "mean": -0.00013010838301852345,
+          "min": -0.20478835701942444,
+          "std": 0.04954782500863075
+        },
+        "coord_conv.conv.weight": {
+          "count": 61440,
+          "max": 0.1617506593465805,
+          "mean": -1.7673786715022288e-05,
+          "min": -0.17138364911079407,
+          "std": 0.03955324366688728
+        }
+      },
+      "profile": "role_aware"
+    },
+    "last_loss": 0.021664796397089958,
+    "model_widths": {
+      "d_model": 512,
+      "features_dim": 512,
+      "ff_dim": 512,
+      "group_norm": {
+        "block1.gn1": {
+          "channels": 48,
+          "groups": 4
+        },
+        "block1.gn2": {
+          "channels": 48,
+          "groups": 4
+        },
+        "block2.gn1": {
+          "channels": 64,
+          "groups": 4
+        },
+        "block2.gn2": {
+          "channels": 64,
+          "groups": 4
+        },
+        "block2.shortcut.1": {
+          "channels": 64,
+          "groups": 4
+        },
+        "block3.gn1": {
+          "channels": 64,
+          "groups": 4
+        },
+        "block3.gn2": {
+          "channels": 64,
+          "groups": 4
+        },
+        "gn_initial": {
+          "channels": 48,
+          "groups": 4
+        },
+        "gn_large": {
+          "channels": 512,
+          "groups": 4
+        },
+        "gn_medium": {
+          "channels": 512,
+          "groups": 4
+        },
+        "gn_small": {
+          "channels": 512,
+          "groups": 4
+        }
+      },
+      "num_heads": 8,
+      "requested_d_model": 512,
+      "rnn_hidden_size": null
+    },
+    "optimizer_updates": 8,
+    "optimizer_updates_per_decision": 0.125,
+    "protocol": {
+      "actions": [
+        "NOOP",
+        "FIRE",
+        "UP",
+        "RIGHT",
+        "LEFT",
+        "RIGHTFIRE",
+        "LEFTFIRE"
+      ],
+      "clip_reward": true,
+      "env_id": "ALE/Assault-v5",
+      "episode_boundaries": [
+        "game_over",
+        "ale_time_limit",
+        "life_loss_segment"
+      ],
+      "fire_reset": true,
+      "frame_stack": 4,
+      "frameskip": 1,
+      "full_action_space": false,
+      "gym_time_limit": null,
+      "life_loss_terminal": true,
+      "max_ale_frames": 108000,
+      "max_pool_frames": 2,
+      "noop_max": 30,
+      "observation": {
+        "dtype": "uint8",
+        "shape": [
+          4,
+          84,
+          84
+        ]
+      },
+      "preprocessing": {
+        "grayscale": "OpenCV RGB2GRAY",
+        "resize": "OpenCV INTER_AREA"
+      },
+      "repeat": 4,
+      "rom_sha256": "d32ca4dd9e849af7b776bc73bf464468839ddab66d7e6efacf877fe6eb841dc2",
+      "rom_source": "ale_py packaged Assault ROM",
+      "screen_size": 84,
+      "sticky_probability": 0.25,
+      "terminal_pooling": "last_available_frames_of_repeat",
+      "wrappers_outer_to_inner": [
+        "VecTransposeImage",
+        "VecFrameStack",
+        "DummyVecEnv",
+        "ReferenceAtariWrapper",
+        "ClipRewardEnv",
+        "WarpFrame",
+        "FireResetEnv",
+        "EpisodicLifeEnv",
+        "ActionRepeat",
+        "NoopResetEnv",
+        "Monitor",
+        "OrderEnforcing",
+        "PassiveEnvChecker",
+        "AtariEnv"
+      ]
+    },
+    "replay_samples_drawn": 256,
+    "replay_samples_per_decision": 4.0,
+    "requested_decisions": 64,
+    "status": "completed",
+    "vector_steps": 64
+  }
+}

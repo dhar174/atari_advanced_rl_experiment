@@ -1,0 +1,89 @@
+{
+  "revision": "02690c50b49d859f55e6b7d581b4bad915d214a5",
+  "runs": [
+    {
+      "id": "gate0-legacy-1",
+      "protocol": "legacy",
+      "sticky_probability": 0.0,
+      "elapsed_seconds": 117.925,
+      "training_decisions": 64,
+      "optimizer_updates": 8,
+      "sampled_transitions": 256,
+      "train_frames": 278,
+      "last_loss": 0.01184684969484806,
+      "evaluation_frames": 19217,
+      "episode": {
+        "end_reason": "game_over",
+        "final_observation_sha256": "62b4c19875256fad5e8f510d196fcf2a0245fd3751660e64dccbda84cb7a53b4",
+        "length": 4795,
+        "return": 21.0,
+        "terminated": true,
+        "truncated": false
+      },
+      "checkpoint_sha256": "754c3a1be8feed1aa23fdcc1a7efd067b1be1f2c2b4adaa4c1fcfbb45e276b52",
+      "eval_sha256": "0b4e67f745ff8804dc95752ee678f788de4c227633de602546fc031105486e87",
+      "policy_members": {
+        "policy.pth": "5e0ca3bb9f367bb7f58c0472cb31b5042edefd199bb9051587837b20a29372b8",
+        "policy.optimizer.pth": "a33b6eda653aa0d4acc77e3cda51881c78ec74d24839cda62f5ee5dc150950fc"
+      }
+    },
+    {
+      "id": "gate0-legacy-2",
+      "protocol": "legacy",
+      "sticky_probability": 0.0,
+      "elapsed_seconds": 108.725,
+      "training_decisions": 64,
+      "optimizer_updates": 8,
+      "sampled_transitions": 256,
+      "train_frames": 278,
+      "last_loss": 0.01184684969484806,
+      "evaluation_frames": 19217,
+      "episode": {
+        "end_reason": "game_over",
+        "final_observation_sha256": "62b4c19875256fad5e8f510d196fcf2a0245fd3751660e64dccbda84cb7a53b4",
+        "length": 4795,
+        "return": 21.0,
+        "terminated": true,
+        "truncated": false
+      },
+      "checkpoint_sha256": "12b950bd1d211c1a29a759827f4585cdad9140627bf965f9f413aa2e6f7754a0",
+      "eval_sha256": "330be86a7be773cc82e09b51f362615daa80b2b08e782e384d1e6abdc5c52772",
+      "policy_members": {
+        "policy.pth": "5e0ca3bb9f367bb7f58c0472cb31b5042edefd199bb9051587837b20a29372b8",
+        "policy.optimizer.pth": "a33b6eda653aa0d4acc77e3cda51881c78ec74d24839cda62f5ee5dc150950fc"
+      }
+    },
+    {
+      "id": "gate0-modern-1",
+      "protocol": "modern",
+      "sticky_probability": 0.25,
+      "elapsed_seconds": 125.354,
+      "training_decisions": 64,
+      "optimizer_updates": 8,
+      "sampled_transitions": 256,
+      "train_frames": 278,
+      "last_loss": 0.021664796397089958,
+      "evaluation_frames": 19217,
+      "episode": {
+        "end_reason": "game_over",
+        "final_observation_sha256": "62b4c19875256fad5e8f510d196fcf2a0245fd3751660e64dccbda84cb7a53b4",
+        "length": 4795,
+        "return": 21.0,
+        "terminated": true,
+        "truncated": false
+      },
+      "checkpoint_sha256": "0de50195776a52714cece03688d9bbff33dca0014ec02105cde7593cdd1ddf5a",
+      "eval_sha256": "ab008d1bd81e2434b4b1b1b6a28c8cc37df7510f4cb8f0de88b6e52a0f7e0db0",
+      "policy_members": {
+        "policy.pth": "3444d2e8ca78e20b1bcd3b0f74c17fa8ef40ff0c6a6244c8292a726a40cb6bb7",
+        "policy.optimizer.pth": "d705c498a503321e049d3e8e52d3cdd2a34d08ee0ed9cf56bb4e19db464eda3c"
+      }
+    }
+  ],
+  "legacy_repeat_comparison": {
+    "policy_and_optimizer_member_bytes_equal": true,
+    "loss_equal": true,
+    "episode_and_final_observation_equal": true,
+    "train_and_eval_frame_totals_equal": true
+  }
+}

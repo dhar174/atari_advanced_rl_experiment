@@ -1,0 +1,18 @@
+{
+  "command": [
+    "/workspace/.python-managed/cpython-3.11.17-linux-x86_64-gnu/bin/python3.11",
+    "-c",
+    "import ast,hashlib,json,pathlib,subprocess\nroot=pathlib.Path.cwd()\nnames=subprocess.run(['git','ls-files','-z'],check=True,capture_output=True).stdout.decode().split('\\0')[:-1]\ncounts={'source_python':0,'test_python':0,'markdown':0,'agent_definitions':0,'skills':0}\ndigests={}\nfor name in names:\n    content=(root/name).read_bytes()\n    digests[name]=hashlib.sha256(content).hexdigest()\n    for label,valid in [('source_python',name.startswith('src/') and name.endswith('.py')),('test_python',name.startswith('tests/') and name.endswith('.py')),('markdown',name.endswith('.md')),('agent_definitions',name.startswith('.agents/agents/')),('skills',name.startswith('.github/skills/'))]:\n        counts[label]+=valid\n    if name.endswith('.py'):\n        ast.parse(content,filename=name)\nhistorical=json.loads((root/'docs/historical-assault.json').read_text())\nassert digests[\"AtariCNN_EX.ipynb\"]==historical[\"notebook_sha256\"]\nprint(json.dumps({\"tracked_files\":len(names),**counts,\"notebook_sha256\":digests['AtariCNN_EX.ipynb'],\"github_workflow_paths\":[n for n in names if n.startswith('.github/workflows/')]},sort_keys=True))"
+  ],
+  "cwd": "/workspace/scratch/atari-review-02690c5/checkout",
+  "started_utc": "2026-12-06T04:12:01.539128+00:00",
+  "stdout": "/workspace/scratch/atari-review-02690c5/receipts/09-coverage-census.stdout",
+  "stderr": "/workspace/scratch/atari-review-02690c5/receipts/09-coverage-census.stderr",
+  "pid": 6284,
+  "state": "finished",
+  "exit_code": 0,
+  "elapsed_seconds": 0.174,
+  "finished_utc": "2026-12-06T04:12:01.713670+00:00",
+  "stdout_bytes": 232,
+  "stderr_bytes": 0
+}
