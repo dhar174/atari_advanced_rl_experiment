@@ -1,0 +1,13 @@
+============================= test session starts ==============================
+platform linux -- Python 3.11.17, pytest-9.1.1, pluggy-1.7.0
+rootdir: /workspace/scratch/atari-review-02690c5/checkout
+configfile: pyproject.toml
+testpaths: tests
+collected 421 items / 409 deselected / 12 selected
+
+tests/test_atari.py .........                                            [ 75%]
+tests/test_dropout_roles.py .                                            [ 83%]
+tests/test_model_widths.py .                                             [ 91%]
+tests/test_recurrent_state.py .                                          [100%]
+
+====================== 12 passed, 409 deselected in 8.20s ======================

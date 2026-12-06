@@ -1,0 +1,18 @@
+{
+  "command": [
+    "/workspace/scratch/atari-review-02690c5/checkout/.venv/bin/python",
+    "-c",
+    "from importlib import metadata\nfrom pathlib import Path\nimport hashlib,json,platform,torch\nfrom ale_py import roms\np=Path(roms.get_rom_path('assault'))\nprint(json.dumps({\"python\":platform.python_version(),\"versions\":{n:metadata.version(n) for n in (\"torch\",\"numpy\",\"opencv-python\",\"gymnasium\",\"ale-py\",\"stable-baselines3\",\"sb3-contrib\",\"pytest\")},\"device\":\"cpu\",\"cuda_available\":torch.cuda.is_available(),\"assault_rom_sha256\":hashlib.sha256(p.read_bytes()).hexdigest()}))\nassert hashlib.sha256(p.read_bytes()).hexdigest()==\"d32ca4dd9e849af7b776bc73bf464468839ddab66d7e6efacf877fe6eb841dc2\""
+  ],
+  "cwd": "/workspace/scratch/atari-review-02690c5/checkout",
+  "started_utc": "2026-12-06T04:07:09.221831+00:00",
+  "stdout": "/workspace/scratch/atari-review-02690c5/receipts/02-runtime.stdout",
+  "stderr": "/workspace/scratch/atari-review-02690c5/receipts/02-runtime.stderr",
+  "pid": 5100,
+  "state": "finished",
+  "exit_code": 0,
+  "elapsed_seconds": 2.624,
+  "finished_utc": "2026-12-06T04:07:11.846338+00:00",
+  "stdout_bytes": 352,
+  "stderr_bytes": 0
+}

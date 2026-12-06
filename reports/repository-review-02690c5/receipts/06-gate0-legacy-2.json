@@ -1,0 +1,32 @@
+{
+  "command": [
+    "uv",
+    "run",
+    "--frozen",
+    "python",
+    "-m",
+    "atari_rl",
+    "run",
+    "--config",
+    "configs/assault.toml",
+    "--protocol",
+    "legacy",
+    "--budget",
+    "smoke",
+    "--seed",
+    "42",
+    "--output",
+    "/workspace/scratch/atari-review-02690c5/runs/gate0-legacy-2"
+  ],
+  "cwd": "/workspace/scratch/atari-review-02690c5/checkout",
+  "started_utc": "2026-12-06T04:11:46.477860+00:00",
+  "stdout": "/workspace/scratch/atari-review-02690c5/receipts/06-gate0-legacy-2.stdout",
+  "stderr": "/workspace/scratch/atari-review-02690c5/receipts/06-gate0-legacy-2.stderr",
+  "pid": 6232,
+  "state": "finished",
+  "exit_code": 0,
+  "elapsed_seconds": 108.725,
+  "finished_utc": "2026-12-06T04:13:35.202724+00:00",
+  "stdout_bytes": 201,
+  "stderr_bytes": 160
+}

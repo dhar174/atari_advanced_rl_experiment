@@ -1,0 +1,22 @@
+{
+  "command": [
+    "uv",
+    "--cache-dir",
+    "/workspace/.cache/uv",
+    "sync",
+    "--locked",
+    "--python",
+    "/workspace/.python-managed/cpython-3.11.17-linux-x86_64-gnu/bin/python3.11"
+  ],
+  "cwd": "/workspace/scratch/atari-review-02690c5/checkout",
+  "started_utc": "2026-12-06T04:04:49.307231+00:00",
+  "stdout": "/workspace/scratch/atari-review-02690c5/receipts/01-locked-sync.stdout",
+  "stderr": "/workspace/scratch/atari-review-02690c5/receipts/01-locked-sync.stderr",
+  "pid": 4623,
+  "state": "finished",
+  "exit_code": 0,
+  "elapsed_seconds": 7.996,
+  "finished_utc": "2026-12-06T04:04:57.303550+00:00",
+  "stdout_bytes": 0,
+  "stderr_bytes": 1488
+}

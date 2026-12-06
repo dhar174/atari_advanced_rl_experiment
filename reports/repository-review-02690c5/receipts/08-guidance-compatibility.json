@@ -1,0 +1,18 @@
+{
+  "command": [
+    "/workspace/scratch/atari-review-02690c5/checkout/.venv/bin/python",
+    "-c",
+    "import inspect,json\nfrom importlib import metadata\nimport numpy as np\nfrom gymnasium.spaces import Box, Discrete\nfrom stable_baselines3 import DQN\nfrom stable_baselines3.common.buffers import ReplayBuffer\nsig=inspect.signature(DQN.__init__)\nassert \"n_steps\" in sig.parameters and \"n_step\" not in sig.parameters\nprint(\"DQN parameter:\",sig.parameters[\"n_steps\"])\ntry:\n    ReplayBuffer(4,Box(0,255,(2,2),dtype=np.uint8),Discrete(2),device=\"cpu\",optimize_memory_usage=True)\nexcept ValueError as e:\n    print(\"Expected documentation-compatibility negative control:\",repr(e))\nelse:\n    raise AssertionError(\"Expected pinned ReplayBuffer to reject memory sharing with default timeouts\")\ntry:\n    print(\"pytest-cov installed:\",metadata.version(\"pytest-cov\"))\nexcept metadata.PackageNotFoundError:\n    print(\"pytest-cov is not installed by the pinned default dev environment\")"
+  ],
+  "cwd": "/workspace/scratch/atari-review-02690c5/checkout",
+  "started_utc": "2026-12-06T04:09:48.465134+00:00",
+  "stdout": "/workspace/scratch/atari-review-02690c5/receipts/08-guidance-compatibility.stdout",
+  "stderr": "/workspace/scratch/atari-review-02690c5/receipts/08-guidance-compatibility.stderr",
+  "pid": 5839,
+  "state": "finished",
+  "exit_code": 0,
+  "elapsed_seconds": 2.711,
+  "finished_utc": "2026-12-06T04:09:51.176738+00:00",
+  "stdout_bytes": 280,
+  "stderr_bytes": 0
+}

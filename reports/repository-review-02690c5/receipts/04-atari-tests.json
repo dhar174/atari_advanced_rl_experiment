@@ -1,0 +1,21 @@
+{
+  "command": [
+    "uv",
+    "run",
+    "--frozen",
+    "pytest",
+    "-m",
+    "atari"
+  ],
+  "cwd": "/workspace/scratch/atari-review-02690c5/checkout",
+  "started_utc": "2026-12-06T04:08:43.535112+00:00",
+  "stdout": "/workspace/scratch/atari-review-02690c5/receipts/04-atari-tests.stdout",
+  "stderr": "/workspace/scratch/atari-review-02690c5/receipts/04-atari-tests.stderr",
+  "pid": 5652,
+  "state": "finished",
+  "exit_code": 0,
+  "elapsed_seconds": 9.092,
+  "finished_utc": "2026-12-06T04:08:52.626836+00:00",
+  "stdout_bytes": 698,
+  "stderr_bytes": 0
+}
