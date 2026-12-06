@@ -90,9 +90,14 @@ latency percentiles and the phase wall interval still includes it.
 The pinned runner is CPU-only. For an actual CUDA model, the sampler reports
 allocator and driver readings for that device and resets allocator peaks
 once per profiling warm-up or steady-state window, not at nested stages.
+A failed reset records the operation and error in `cuda_peak_reset_reason`
+and omits that window's peak values.
 The minimum observed steady-state headroom is reported separately for host
 available RAM, each readable finite cgroup v2 budget, and CUDA driver memory
-where applicable. Host-wide free memory alone is not a process guarantee.
+where applicable. Each budget reports its observed and expected sample counts.
+A budget with some missing readings is labeled `insufficient_coverage` and
+retains its minimum observed value. Host-wide free memory alone is not a
+process guarantee.
 A mount above the process cgroup namespace is labeled ancestor-only rather
 than treated as evidence of the leaf's limit.
 `--profile-min-headroom-percent` sets the reporting target and defaults to

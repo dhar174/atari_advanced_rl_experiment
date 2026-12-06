@@ -122,25 +122,40 @@ def test_missing_probes_do_not_fabricate_capacity_or_measurements():
     assert report["cgroups"]["status"] == "no_readable_finite_budget"
 
 
-def test_failed_cuda_peak_reset_does_not_report_lifetime_peaks_as_window_peaks():
+@pytest.mark.parametrize("operation", ["synchronize", "reset_peak_memory_stats"])
+def test_failed_cuda_peak_reset_preserves_reason_and_suppresses_window_peaks(operation):
     def failed(_):
         raise RuntimeError("allocator unavailable")
 
     cuda = SimpleNamespace(
-        synchronize=lambda _: None, reset_peak_memory_stats=failed,
+        synchronize=lambda _: None, reset_peak_memory_stats=lambda _: None,
         memory_allocated=lambda _: 20, memory_reserved=lambda _: 30,
         max_memory_allocated=lambda _: 400, max_memory_reserved=lambda _: 500,
         mem_get_info=lambda _: (15, 100),
     )
+    setattr(cuda, operation, failed)
     backend = MemoryBackend(read=lambda _: None, cuda=cuda)
     backend.set_device("cuda:1")
     r = ResourceTelemetry(20, backend=backend)
-    r.start_phase("steady_state")
-    r.end_phase("steady_state")
+    r.start_phase("profiling_warmup")
+    r.end_phase("profiling_warmup")
     report = r.report()
     assert report["cuda"]["status"] == "partial"
-    assert report["phases"]["steady_state"]["cuda_peak_reset"] is False
-    assert "cuda.peak_reserved_bytes" not in report["phases"]["steady_state"]["metrics"]
+    phase = report["phases"]["profiling_warmup"]
+    expected_reason = f"{operation}: RuntimeError: allocator unavailable"
+    assert phase["cuda_peak_reset"] is False
+    assert phase["cuda_peak_reset_reason"] == expected_reason
+    assert not any(name.startswith("cuda.peak_") for name in phase["metrics"])
+    assert phase["metrics"]["cuda.allocated_bytes"]["max"] == 20
+
+    setattr(cuda, operation, lambda _: None)
+    r.start_phase("steady_state")
+    r.end_phase("steady_state")
+    recovered = r.report()["phases"]["steady_state"]
+    assert recovered["cuda_peak_reset"] is True
+    assert "cuda_peak_reset_reason" not in recovered
+    assert recovered["metrics"]["cuda.peak_reserved_bytes"]["max"] == 500
+    assert r.report()["phases"]["profiling_warmup"]["cuda_peak_reset_reason"] == expected_reason
 
 
 @pytest.mark.skipif(not Path("/proc/self/status").is_file(), reason="requires Linux procfs")
@@ -222,6 +237,32 @@ def test_known_budget_missing_during_steady_state_is_partial():
     headroom = r.report()["steady_state_headroom"]
     assert headroom["status"] == "partial"
     assert headroom["unavailable_budgets"] == ["cgroup:/sys/fs/cgroup"]
+
+
+@pytest.mark.parametrize("available", [10, 70])
+def test_intermittent_steady_state_headroom_is_insufficient_coverage(available):
+    files = {
+        "/proc/meminfo": f"MemTotal: 100 kB\nMemAvailable: {available} kB\n",
+        "/proc/self/cgroup": "0::/\n",
+        "/proc/self/mountinfo": "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        "/sys/fs/cgroup/memory.current": "45",
+        "/sys/fs/cgroup/memory.max": "100",
+    }
+    r = ResourceTelemetry(20, backend=MemoryBackend(read=lambda path: files.get(str(path))))
+    r.start_phase("steady_state")
+    del files["/proc/meminfo"]
+    r.end_phase("steady_state")
+
+    headroom = r.report()["steady_state_headroom"]
+    assert headroom["status"] == "insufficient_coverage"
+    assert headroom["unavailable_budgets"] == []
+    assert headroom["budgets"]["host_memavailable_percent"] == {
+        "minimum_percent": available, "samples": 1, "expected_samples": 2,
+        "status": "insufficient_coverage",
+    }
+    assert headroom["budgets"]["cgroup:/sys/fs/cgroup"] == {
+        "minimum_percent": 55, "samples": 2, "expected_samples": 2, "status": "met",
+    }
 
 
 def test_unindexed_cuda_device_is_resolved_before_later_sampling():

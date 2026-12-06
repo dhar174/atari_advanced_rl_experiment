@@ -92,6 +92,7 @@ class MemoryBackend:
         self.read = read
         self.cuda = cuda
         self.device = torch.device("cpu")
+        self.cuda_peak_reset_reason: str | None = None
         self.cgroups = _cgroup_directories(self._read("/proc/self/cgroup"), self._read("/proc/self/mountinfo"))
 
     def _read(self, path):
@@ -107,12 +108,16 @@ class MemoryBackend:
         self.device = device
 
     def reset_cuda_peak(self):
+        self.cuda_peak_reset_reason = None
         if self.device.type != "cuda":
             return None
+        operation = "synchronize"
         try:
             self.cuda.synchronize(self.device)
+            operation = "reset_peak_memory_stats"
             self.cuda.reset_peak_memory_stats(self.device)
-        except _CUDA_ERRORS:
+        except _CUDA_ERRORS as error:
+            self.cuda_peak_reset_reason = f"{operation}: {type(error).__name__}: {error}"
             return False
         return True
 
@@ -259,8 +264,11 @@ class ResourceTelemetry:
         self._cycle_seen = set()
 
     def start_phase(self, phase):
-        self.phases[phase] = {"samples": 0, "metrics": {}, "headroom": {}, "stages": {},
-                              "cuda_peak_reset": self.backend.reset_cuda_peak() if phase in WINDOWS else None}
+        reset = self.backend.reset_cuda_peak() if phase in WINDOWS else None
+        phase_data = {"samples": 0, "metrics": {}, "headroom": {}, "stages": {}, "cuda_peak_reset": reset}
+        if reset is False:
+            phase_data["cuda_peak_reset_reason"] = self.backend.cuda_peak_reset_reason
+        self.phases[phase] = phase_data
         self.capture(phase)
 
     def end_phase(self, phase):
@@ -314,13 +322,28 @@ class ResourceTelemetry:
 
     def report(self):
         metric_keys = {key for data in self.phases.values() for key in data["metrics"]}
-        budgets = {
-            name: {"minimum_percent": values["min"], "samples": values["samples"],
-                   "status": "met" if values["min"] >= self.target else "below_target"}
-            for name, values in self.phases.get("steady_state", {}).get("headroom", {}).items()
-        }
-        bad = any(entry["status"] == "below_target" for entry in budgets.values())
+        steady_state = self.phases.get("steady_state", {})
+        expected_samples = steady_state.get("samples", 0)
+        budgets = {}
+        for name, values in steady_state.get("headroom", {}).items():
+            if values["samples"] < expected_samples:
+                status = "insufficient_coverage"
+            else:
+                status = "met" if values["min"] >= self.target else "below_target"
+            budgets[name] = {"minimum_percent": values["min"], "samples": values["samples"],
+                             "expected_samples": expected_samples, "status": status}
+
         missing_budgets = sorted({key for data in self.phases.values() for key in data["headroom"]} - budgets.keys())
+        budget_statuses = {entry["status"] for entry in budgets.values()}
+        if not budgets:
+            headroom_status = "unavailable"
+        elif "below_target" in budget_statuses:
+            headroom_status = "below_target"
+        elif "insufficient_coverage" in budget_statuses:
+            headroom_status = "insufficient_coverage"
+        else:
+            headroom_status = "partial" if missing_budgets else "met"
+
         cuda_measured = sum(f"cuda.{name}" in metric_keys for name in CUDA_METRICS)
         cuda = self.backend.device.type == "cuda"
         cgroups = sorted(key.removesuffix(".limit_bytes") for key in metric_keys
@@ -341,8 +364,7 @@ class ResourceTelemetry:
             "steady_state_headroom": {
                 "target_percent": self.target, "comparison": "minimum_observed_by_budget",
                 "budgets": budgets, "unavailable_budgets": missing_budgets,
-                "status": ("unavailable" if not budgets else "below_target" if bad
-                           else "partial" if missing_budgets else "met"),
+                "status": headroom_status,
             },
             "phases": self.phases,
         }
