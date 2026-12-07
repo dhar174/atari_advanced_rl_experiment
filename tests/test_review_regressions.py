@@ -137,6 +137,30 @@ def test_start_vocabulary_and_observed_ratios():
     assert update_statistics(0, 0, 32)["optimizer_updates_per_decision"] is None
 
 
+def test_env_setup_preserves_error_if_vector_close_fails(monkeypatch):
+    from types import SimpleNamespace
+
+    from atari_rl import protocol
+    from atari_rl.config import load_config
+
+    spec = load_config("configs/assault.toml", "modern", "smoke")["protocol"]
+    setup_error = RuntimeError("frame stack setup failed")
+
+    def fail_setup(*_args, **_kwargs):
+        raise setup_error
+
+    def fail_close():
+        raise OSError("vector close failed")
+
+    monkeypatch.setattr(protocol, "make_vec_env", lambda *_args, **_kwargs: SimpleNamespace(close=fail_close))
+    monkeypatch.setattr(protocol, "VecFrameStack", fail_setup)
+
+    with pytest.raises(RuntimeError, match="frame stack setup failed") as raised:
+        protocol.make_env(spec, training=True, env_seed=1, action_seed=2, observation_seed=3)
+    assert raised.value is setup_error
+    assert any("OSError: vector close failed" in note for note in raised.value.__notes__)
+
+
 @pytest.mark.parametrize("decisions,frequency", [(65, 4), (64, 0), (64, -4), (64, 2.0)])
 def test_invalid_rollout_horizons_fail_before_training(tmp_path, decisions, frequency):
     from pathlib import Path

@@ -92,6 +92,21 @@ def test_invalid_toml_fails_before_run_or_environment(tmp_path, monkeypatch, sec
     assert not output.exists()
 
 
+def test_unregistered_env_id_fails_before_run_creation(tmp_path):
+    from atari_rl.__main__ import run_command
+
+    env_id = "ALE/DoesNotExist-v5"
+    config = tmp_path / "unknown_env.toml"
+    config.write_text(set_config_value(CONFIG.read_text(), "protocol.modern", "env_id", f'"{env_id}"'))
+    output = tmp_path / "run"
+    args = SimpleNamespace(config=config, protocol="modern", budget="smoke", output=output,
+                           seed=42, tensorboard=False, profile_options=None)
+
+    with pytest.raises(ValueError, match=rf"env_id.*{env_id}"):
+        run_command(args)
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("profile,sticky", [("legacy", 0), ("modern", 0.25)])
 @pytest.mark.parametrize("budget", ["smoke", "reference"])
 def test_pinned_defaults_resolve_for_both_profiles_and_budgets(profile, sticky, budget):

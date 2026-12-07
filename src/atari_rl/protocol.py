@@ -11,6 +11,7 @@ from stable_baselines3.common.atari_wrappers import (
 from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.vec_env import VecFrameStack, VecTransposeImage
 
+from .artifacts import preserve_primary_error
 from .config import validate_protocol
 
 
@@ -69,7 +70,6 @@ class ReferenceAtariWrapper(gym.Wrapper):
 
 def make_env(spec: dict, *, training: bool, env_seed: int, action_seed: int, observation_seed: int):
     validate_protocol(spec)
-    gym.register_envs(ale_py)
     rom = Path(ale_py.roms.get_rom_path("assault"))
     digest = hashlib.sha256(rom.read_bytes()).hexdigest()
     if digest != spec["rom_sha256"]:
@@ -125,6 +125,7 @@ def make_env(spec: dict, *, training: bool, env_seed: int, action_seed: int, obs
         if effective["observation"] != {"shape": [4, 84, 84], "dtype": "uint8"}:
             raise ValueError("unexpected wrapped observation contract")
         return env, effective, ale
-    except BaseException:
-        vector.close()
+    except BaseException as error:
+        with preserve_primary_error("close vector environment after setup failed", error):
+            vector.close()
         raise

@@ -6,6 +6,9 @@ import re
 from sys import float_info
 import tomllib
 
+import ale_py
+import gymnasium as gym
+
 from .coordinates import resolve_model_coordinates
 from .dropout import DROPOUT_MODEL_KEYS, resolve_model_dropout
 from .init_profiles import model_init_profile
@@ -76,6 +79,11 @@ def validate_protocol(protocol: dict) -> None:
     env_id = protocol.get("env_id")
     if not isinstance(env_id, str) or not env_id or any(char.isspace() for char in env_id):
         raise ValueError("env_id must be a nonempty environment ID without whitespace")
+    gym.register_envs(ale_py)
+    try:
+        gym.spec(env_id)
+    except gym.error.Error as error:
+        raise ValueError(f"env_id {env_id!r} must name a registered Gymnasium environment") from error
     digest = protocol.get("rom_sha256")
     if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
         raise ValueError("rom_sha256 must be a 64-character lowercase hexadecimal digest")
