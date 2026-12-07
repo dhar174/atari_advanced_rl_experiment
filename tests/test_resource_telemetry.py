@@ -118,7 +118,11 @@ def test_missing_probes_do_not_fabricate_capacity_or_measurements():
     report = r.report()
     assert report["host"]["status"] == "unavailable"
     assert report["cuda"]["status"] == "not_applicable"
-    assert report["steady_state_headroom"]["status"] == "unavailable"
+    headroom = report["steady_state_headroom"]
+    assert headroom["status"] == "unavailable"
+    assert headroom["coverage_complete"] is False and headroom["expected_samples"] == 2
+    expected_missing = ["host_memavailable_percent"] if sys.platform == "linux" else []
+    assert headroom["unavailable_budgets"] == expected_missing
     assert report["cgroups"]["status"] == "no_readable_finite_budget"
 
 
@@ -254,7 +258,8 @@ def test_intermittent_steady_state_headroom_is_insufficient_coverage(available):
     r.end_phase("steady_state")
 
     headroom = r.report()["steady_state_headroom"]
-    assert headroom["status"] == "insufficient_coverage"
+    assert headroom["status"] == ("below_target" if available < 20 else "insufficient_coverage")
+    assert headroom["coverage_complete"] is False
     assert headroom["unavailable_budgets"] == []
     assert headroom["budgets"]["host_memavailable_percent"] == {
         "minimum_percent": available, "samples": 1, "expected_samples": 2,
@@ -273,3 +278,52 @@ def test_unindexed_cuda_device_is_resolved_before_later_sampling():
     backend = MemoryBackend(read=lambda _: None, cuda=CUDA())
     backend.set_device("cuda")
     assert backend.device == torch.device("cuda:2")
+
+
+def test_cuda_headroom_expected_even_if_driver_query_never_succeeds():
+    def unavailable(_):
+        raise RuntimeError("driver has no reading")
+
+    cuda = SimpleNamespace(
+        synchronize=lambda _: None, reset_peak_memory_stats=lambda _: None,
+        memory_allocated=lambda _: 20, memory_reserved=lambda _: 30,
+        max_memory_allocated=lambda _: 40, max_memory_reserved=lambda _: 50,
+        mem_get_info=unavailable,
+    )
+    backend = MemoryBackend(
+        read=lambda path: "MemTotal: 100 kB\nMemAvailable: 75 kB\n" if str(path) == "/proc/meminfo" else None,
+        cuda=cuda,
+    )
+    backend.set_device("cuda:1")
+    telemetry = ResourceTelemetry(20, backend=backend)
+    telemetry.start_phase("steady_state")
+    telemetry.end_phase("steady_state")
+
+    report = telemetry.report()
+    assert report["cuda"]["status"] == "partial"
+    headroom = report["steady_state_headroom"]
+    assert headroom["status"] == "partial"
+    assert headroom["unavailable_budgets"] == ["cuda_driver_free_percent"]
+    assert headroom["coverage_complete"] is False
+    assert headroom["expected_samples"] == 2
+    assert headroom["budgets"]["host_memavailable_percent"]["samples"] == 2
+    assert "cuda_driver_free_percent" not in headroom["budgets"]
+
+
+@pytest.mark.parametrize("limit,status", [("100", "partial"), ("max", "met")])
+def test_known_finite_cgroup_limit_requires_samples_from_first_capture(limit, status):
+    files = {
+        "/proc/meminfo": "MemTotal: 100 kB\nMemAvailable: 75 kB\n",
+        "/proc/self/cgroup": "0::/\n",
+        "/proc/self/mountinfo": "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        "/sys/fs/cgroup/memory.max": limit,
+    }
+    telemetry = ResourceTelemetry(20, backend=MemoryBackend(read=lambda path: files.get(str(path))))
+    telemetry.start_phase("steady_state")
+    telemetry.end_phase("steady_state")
+    headroom = telemetry.report()["steady_state_headroom"]
+    assert headroom["status"] == status
+    expected_missing = ["cgroup:/sys/fs/cgroup"] if limit != "max" else []
+    assert headroom["unavailable_budgets"] == expected_missing
+    assert headroom["coverage_complete"] == (limit == "max")
+    assert headroom["expected_samples"] == 2

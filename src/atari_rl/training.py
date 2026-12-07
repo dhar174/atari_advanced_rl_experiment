@@ -1,5 +1,5 @@
 """Run the original SB3 learner with an explicit smoke or historical-scale budget."""
-from contextlib import nullcontext, suppress
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -15,7 +15,7 @@ from stable_baselines3.common.buffers import NStepReplayBuffer, ReplayBuffer
 from stable_baselines3.common.logger import Logger, configure
 import torch
 
-from .artifacts import digest
+from .artifacts import cleanup_on_exit, digest, preserve_primary_error
 from .config import resolve_dqn_image_preprocessing
 from .counters import ale_counter, counter_contract, counter_window, dense_snapshot, observe_optimizer
 from .dropout import resolve_model_dropout
@@ -103,15 +103,12 @@ class LossLogger(Logger):
 
 def save_checkpoint(model: DQN, target: Path) -> dict:
     fd, name = tempfile.mkstemp(dir=target.parent, prefix=".checkpoint.", suffix=".zip")
-    os.close(fd)
-    try:
+    with cleanup_on_exit("remove temporary checkpoint", lambda: Path(name).unlink(missing_ok=True)):
+        os.close(fd)
         model.save(name)
         with open(name, "rb") as checkpoint:
             os.fsync(checkpoint.fileno())
         os.replace(name, target)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(name)
     return {"path": target.name, "sha256": digest(target)}
 
 
@@ -131,11 +128,9 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
     profiler = StageProfiler(profile, resources=ResourceTelemetry(profile.min_headroom_percent))
     try:
         _train_reference(run, config, seeds, tensorboard, profiler)
-    except BaseException as original:
-        try:
-            profiler.write(run, "interrupted" if isinstance(original, KeyboardInterrupt) else "failed")
-        except Exception as report_error:
-            original.add_note(f"could not write partial profile: {report_error}")
+    except BaseException as error:
+        with preserve_primary_error("write partial profile", error):
+            profiler.write(run, "interrupted" if isinstance(error, KeyboardInterrupt) else "failed")
         raise
     profiler.write(run, "completed")
 
@@ -153,7 +148,6 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
     walls = (None, None)
     learned = False
     counters = None
-    original = None
 
     def report():
         after_frames = frames.read()
@@ -187,7 +181,31 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
                                 gradient_steps=model.gradient_steps if model is not None else None,
                                 sample_source=sample_source, optimizer_source="optimizer_step_post_hook")
 
-    try:
+    def finalize_counters():
+        if profiler is not None and not learned:
+            profiler.finish()
+        final_counters = report() if counters is None else counters
+        whole = final_counters["windows"]["whole_training"]
+        counts, rates = whole["counts"], whole["rates"]
+        loss = logger.last_loss if logger is not None else None
+        run.phase("training", counters=final_counters, decisions=counts["real_agent_decisions"],
+                  vector_steps=counts["vector_steps"], optimizer_updates=counts["optimizer_updates"],
+                  ale_frames=counts["emulator_frames"], ale_frames_include_reset_work=True,
+                  last_loss=loss if loss is not None and math.isfinite(loss) else None,
+                  optimizer_updates_per_decision=rates["optimizer_updates_per_real_decision"],
+                  replay_samples_drawn=counts["sampled_transitions"],
+                  replay_samples_per_decision=rates["sampled_transitions_per_real_decision"])
+
+    def close_logger():
+        if logger is not None:
+            with profiler.stage("logging") if profiler else nullcontext():
+                logger.close()
+
+    with (
+        cleanup_on_exit("close training environment", env.close),
+        cleanup_on_exit("close training logger", close_logger),
+        cleanup_on_exit("finalize training counters", finalize_counters),
+    ):
         run.phase("training", protocol=effective)
         if profiler is not None:
             profiler.capture_memory("model_construction", "before")
@@ -237,36 +255,10 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
                 logger.counter_rates(counters)
                 logger.dump(step=model.num_timesteps)
         with profiler.stage("checkpoint_io") if profiler else nullcontext():
+            # SB3 saves algorithm attributes with the model. A Discrete space
+            # alone cannot identify what each action index meant during training.
+            if "actions" in effective:
+                model.atari_action_meanings = effective["actions"]
             checkpoint = save_checkpoint(model, run.path / "checkpoint.zip")
-    except BaseException as error:
-        original = error
-        raise
-    finally:
-        try:
-            if profiler is not None and not learned:
-                profiler.finish()
-            if counters is None:
-                counters = report()
-            whole = counters["windows"]["whole_training"]
-            counts, rates = whole["counts"], whole["rates"]
-            loss = logger.last_loss if logger is not None else None
-            run.phase("training", counters=counters, decisions=counts["real_agent_decisions"],
-                      vector_steps=counts["vector_steps"], optimizer_updates=counts["optimizer_updates"],
-                      ale_frames=counts["emulator_frames"], ale_frames_include_reset_work=True,
-                      last_loss=loss if loss is not None and math.isfinite(loss) else None,
-                      optimizer_updates_per_decision=rates["optimizer_updates_per_real_decision"],
-                      replay_samples_drawn=counts["sampled_transitions"],
-                      replay_samples_per_decision=rates["sampled_transitions_per_real_decision"])
-        except BaseException as counter_error:
-            if original is None:
-                raise
-            original.add_note(f"could not finalize training counters: {counter_error}")
-        finally:
-            try:
-                if logger is not None:
-                    with profiler.stage("logging") if profiler else nullcontext():
-                        logger.close()
-            finally:
-                env.close()
 
     run.phase("training", status="completed", checkpoint=checkpoint)

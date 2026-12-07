@@ -217,3 +217,54 @@ def test_attention_output_and_eval_receipt_cannot_contain_each_other(tmp_path):
     capture = EvaluationAttention(output / 'maps', [(0, 0)], 'all', 'averaged')
     with pytest.raises(ValueError, match='must not contain'):
         capture.validate_paths(tmp_path / 'source', output)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("additive", [False, True])
+def test_fully_masked_attention_is_neutral_with_and_without_capture(batched, additive):
+    from atari_rl.attention_diagnostics import capture_attention
+
+    block = SimpleAttentionBlock(8, 2, 16).eval()
+    x = torch.arange(64, dtype=torch.float32).reshape(2, 4, 8) / 64
+    blocked = torch.tensor([[True, True, True, True], [False, True, False, True]])
+    if not batched:
+        x, blocked = x[0], blocked[0]
+    mask = torch.zeros_like(blocked, dtype=x.dtype).masked_fill(blocked, -torch.inf) if additive else blocked
+    original_mask = mask.clone()
+    with torch.inference_mode():
+        block.mha.out_proj.bias.fill_(0.75)
+        empty_row = x[0] if batched else x
+        expected = empty_row + block.ff(block.norm2(empty_row))
+        ordinary = block(x, key_padding_mask=mask)
+        torch.testing.assert_close(ordinary[0] if batched else ordinary, expected)
+        if batched:
+            torch.testing.assert_close(ordinary[1], block(x[1], key_padding_mask=mask[1]))
+
+        block.record_attention = True
+        torch.testing.assert_close(block(x, key_padding_mask=mask), ordinary)
+        legacy, = block.pop_attention_maps()
+        assert legacy.shape == ((2 if batched else 1), 2, 4, 4)
+        assert torch.count_nonzero(legacy[0]) == 0
+        if batched:
+            assert torch.count_nonzero(legacy[1, ..., blocked[1]]) == 0
+            torch.testing.assert_close(legacy[1].sum(dim=-1), torch.ones(2, 4))
+
+        with capture_attention({"small": block}, heads="averaged") as capture:
+            torch.testing.assert_close(block(x, key_padding_mask=mask), ordinary)
+        item, = capture.maps
+        assert item.returned_shape == ((2, 4, 4) if batched else (4, 4))
+        assert item.weights.shape == (4, 4) and torch.count_nonzero(item.weights) == 0
+        torch.testing.assert_close(mask, original_mask)
+        assert block.record_attention
+        assert block.pop_attention_maps() == []
+
+
+def test_captured_fully_masked_attention_has_finite_gradients():
+    from atari_rl.attention_diagnostics import capture_attention
+
+    block = SimpleAttentionBlock(8, 2, 16, p_dropout=0).train()
+    x = torch.randn(4, 8, requires_grad=True)
+    with capture_attention({"small": block}, heads="all"):
+        block(x, key_padding_mask=torch.ones(4, dtype=torch.bool)).square().sum().backward()
+    assert x.grad.isfinite().all()
+    assert torch.count_nonzero(block.mha.in_proj_weight.grad) == 0

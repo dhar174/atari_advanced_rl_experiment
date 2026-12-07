@@ -7,7 +7,7 @@ import sys
 
 import torch
 
-from .artifacts import Run, digest, runtime_identity, source_identity
+from .artifacts import Run, digest, preserve_primary_error, runtime_identity, source_identity
 from .attention_diagnostics import EvaluationAttention, SCALES
 from .config import load_config, seeds_for
 from .evaluation import evaluate_checkpoint
@@ -30,8 +30,13 @@ def run_command(args):
                         profile=args.profile_options)
         output = run.path / "evaluation.json"
         run.phase("evaluation", status="running", path=output.name)
-        subprocess.run([sys.executable, "-m", "atari_rl", "evaluate", "--run-dir", str(run.path),
-                        "--episodes", "1", "--action-mode", "deterministic", "--output", str(output)], check=True)
+        try:
+            subprocess.run([sys.executable, "-m", "atari_rl", "evaluate", "--run-dir", str(run.path),
+                            "--episodes", "1", "--action-mode", "deterministic", "--output", str(output)], check=True)
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 130:
+                raise KeyboardInterrupt("evaluator exited with status 130") from error
+            raise
         result = json.loads(output.read_text())
         if result["status"] != "completed" or result["checkpoint"] != run.data["training"]["checkpoint"]:
             raise RuntimeError("missing or invalid evaluation receipt")
@@ -100,7 +105,10 @@ def main():
             result = evaluate_checkpoint(args.run_dir, args.output, episodes=args.episodes, mode=args.action_mode,
                                          attention=args.attention)
             print(f"Evaluation complete: {args.output} ({len(result['episodes'])} episode(s))", flush=True)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as error:
+        with preserve_primary_error("print interruption notes", error):
+            for note in getattr(error, "__notes__", ()):
+                print(note, file=sys.stderr)
         return 130
     return 0
 

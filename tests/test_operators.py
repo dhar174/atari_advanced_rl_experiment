@@ -169,3 +169,41 @@ def test_cuda_operator_trace_only_claims_observed_events():
         assert outcome['top_self_device']
     else:
         assert not outcome['top_self_device']
+
+
+def test_partially_started_native_trace_stops_after_close_also_fails(monkeypatch):
+    from atari_rl import operators
+
+    native = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU])
+    original = ValueError("native start failed after activation")
+
+    class BrokenEntryAndClose:
+        def __enter__(self):
+            native.__enter__()
+            raise original
+
+        def __exit__(self, *_):
+            raise OSError("native close failed before stopping")
+
+        def stop(self):
+            native.stop()
+
+    recorder = OperatorRecorder("cpu")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.profiler, "profile", lambda **_: BrokenEntryAndClose())
+            with pytest.raises(ValueError) as caught:
+                with recorder:
+                    pytest.fail("workload should not start")
+        assert caught.value is original
+        assert any("native close failed before stopping" in note for note in original.__notes__)
+        assert recorder.started_trace and not recorder.active and recorder.profiler is None
+        assert operators._ACTIVE.get() is None and not operators._KINETO_LOCK.locked()
+        assert not torch.autograd._profiler_enabled()
+
+        with OperatorRecorder("cpu") as next_recorder:
+            torch.arange(3).add(1)
+        assert next_recorder.report()["top_self_cpu"]
+    finally:
+        if torch.autograd._profiler_enabled():
+            native.stop()

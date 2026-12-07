@@ -104,7 +104,7 @@ class AttentionCapture:
         shape = (batch, block.mha.num_heads, tokens, tokens) if heads else (batch, tokens, tokens)
         return scale, call, heads, b * times + t, shape if x.ndim == 3 else shape[1:]
 
-    def retain(self, selection, weights, grid):
+    def retain(self, selection, weights, grid, *, fully_masked=None):
         scale, call, heads, index, shape = selection
         check_layout(weights, shape)
         unbatched = len(shape) == (3 if heads else 2)
@@ -112,6 +112,9 @@ class AttentionCapture:
         if heads:
             selected = selected[list(heads)]
         selected = selected.to(device='cpu', copy=True)
+        if fully_masked is not None:
+            empty = fully_masked if unbatched else fully_masked[index]
+            selected.masked_fill_(empty.to(device='cpu'), 0)
         self.maps.append(AttentionMap(scale, call, self.sample, grid, heads, shape, selected))
         self.retained[scale] += 1
         self.retained_bytes += selected.numel() * selected.element_size()
