@@ -1,10 +1,11 @@
+import errno
 import json
 import shutil
 
 import pytest
 import torch
 
-from atari_rl import learner_checkpoint, training
+from atari_rl import evaluation, learner_checkpoint, training
 from atari_rl.artifacts import Run, atomic_json, digest
 from atari_rl.config import seeds_for
 
@@ -29,13 +30,13 @@ def trained_run(tmp_path_factory):
     with pytest.MonkeyPatch.context() as patch, Run(run_dir, {"config": config, "seeds": seeds}) as run:
         patch.setattr(training, "make_env", lambda *_args, **_kwargs: (Images(), effective, None))
         patch.setattr(training, "build_model", capture_model)
-        training.train_reference(run, config, seeds)
+        training.train_reference(run, config, seeds, save_learner_state=True)
         run.phase("evaluation", status="completed")
         run.complete()
     return run_dir, models[0]
 
 
-def test_reference_training_publishes_reconstructable_learner_checkpoint(trained_run, monkeypatch):
+def test_opted_in_training_publishes_reconstructable_learner_checkpoint(trained_run, monkeypatch):
     run_dir, original = trained_run
     manifest = json.loads((run_dir / "manifest.json").read_text())
     ref = manifest["training"]["learner_checkpoint"]
@@ -82,6 +83,61 @@ def test_reference_training_publishes_reconstructable_learner_checkpoint(trained
         assert model.replay_buffer.size() == 0
     finally:
         model.get_env().close()
+
+
+def test_default_training_only_publishes_sb3_checkpoint(tmp_path, monkeypatch):
+    config, seeds = toy_config(), seeds_for(42)
+    monkeypatch.setattr(training, "make_env", lambda *_args, **_kwargs: (Images(), config["protocol"], None))
+
+    def unexpected_save(*_args, **_kwargs):
+        pytest.fail("default training tried to save learner state")
+
+    monkeypatch.setattr(training, "save_learner_checkpoint", unexpected_save)
+    run_dir = tmp_path / "default"
+    with Run(run_dir, {"config": config, "seeds": seeds}) as run:
+        training.train_reference(run, config, seeds)
+        run.phase("evaluation", status="completed")
+        run.complete()
+
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    checkpoint = manifest["training"]["checkpoint"]
+    assert checkpoint["path"] == "checkpoint.zip"
+    assert checkpoint["sha256"] == digest(run_dir / checkpoint["path"])
+    assert "learner_checkpoint" not in manifest["training"]
+    assert not (run_dir / "learner-state.pt").exists()
+
+
+def test_failed_learner_state_save_leaves_sb3_checkpoint_evaluable(tmp_path, monkeypatch):
+    config, seeds = toy_config(), seeds_for(42)
+    effective = dict(config["protocol"], actions=["NOOP", "FIRE", "UP"])
+    for module in (training, evaluation):
+        monkeypatch.setattr(module, "make_env", lambda *_args, **_kwargs: (Images(), effective, None))
+    run_dir = tmp_path / "failed-save"
+    error = OSError(errno.ENOSPC, "test learner-state write failed")
+
+    def fail_save(*_args, **_kwargs):
+        published = json.loads((run_dir / "manifest.json").read_text())["training"]
+        assert published["status"] == "completed"
+        assert published["checkpoint"]["sha256"] == digest(run_dir / "checkpoint.zip")
+        raise error
+
+    monkeypatch.setattr(training, "save_learner_checkpoint", fail_save)
+    with pytest.raises(OSError) as caught:
+        with Run(run_dir, {"config": config, "seeds": seeds}) as run:
+            training.train_reference(run, config, seeds, save_learner_state=True)
+    assert caught.value is error
+
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["status"] == "failed"
+    assert manifest["training"]["status"] == "completed"
+    assert manifest["training"]["learner_checkpoint_error"] == {"type": "OSError", "message": str(error)}
+    assert "learner_checkpoint" not in manifest["training"]
+    assert not (run_dir / "learner-state.pt").exists()
+    output = tmp_path / "evaluation.json"
+    evaluation.evaluate_checkpoint(run_dir, output, episodes=1, mode="deterministic")
+    receipt = json.loads(output.read_text())
+    assert receipt["status"] == "completed"
+    assert receipt["checkpoint"] == manifest["training"]["checkpoint"]
 
 
 @pytest.fixture

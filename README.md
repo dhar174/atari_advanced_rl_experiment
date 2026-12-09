@@ -386,9 +386,15 @@ Use `--action-mode stochastic` for a separately labeled seeded epsilon-greedy ev
 
 ### Reconstruct learner state
 
-Successful training also writes `learner-state.pt`. The manifest's
-`training.learner_checkpoint` entry records its relative path, SHA-256,
-checkpoint version, checkpoint ID, and originating run ID. Version 1 records
+Add `--save-learner-state` to the `run` command to also write `learner-state.pt`.
+The default run saves `checkpoint.zip` for evaluation. If the requested
+learner-state write fails, `run` exits with an error and records it in
+`training.learner_checkpoint_error`. The standalone `evaluate` command can still
+load `checkpoint.zip` from the completed training phase.
+
+On success, the manifest's `training.learner_checkpoint` entry records the
+relative path, SHA-256, checkpoint version, checkpoint ID, and originating run
+ID. Version 1 records
 the model specification, effective configuration, separate online and target
 network states, Adam state, and the learner's decision, vector step, update,
 and episode counters.

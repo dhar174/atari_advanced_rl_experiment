@@ -57,10 +57,14 @@ def test_changed_checkpoint_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "returncode,status,child_receipt",
-    [(0, "completed", True), (130, "interrupted", True), (130, "interrupted", False), (1, "failed", True)],
+    "returncode,status,child_receipt,save_learner_state",
+    [
+        (0, "completed", True, False), (0, "completed", True, True),
+        (130, "interrupted", True, False), (130, "interrupted", False, False), (1, "failed", True, False),
+    ],
 )
-def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode, status, child_receipt):
+def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode, status, child_receipt,
+                                               save_learner_state):
     import subprocess
     import sys
     from pathlib import Path
@@ -72,7 +76,8 @@ def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode
     run_path = tmp_path / "run"
     checkpoint = {"path": "checkpoint.zip", "sha256": hashlib.sha256(b"trained").hexdigest()}
 
-    def train(run, *_args, **_kwargs):
+    def train(run, *_args, **kwargs):
+        assert kwargs["save_learner_state"] is save_learner_state
         (run.path / checkpoint["path"]).write_bytes(b"trained")
         run.phase("training", status="completed", decisions=64, checkpoint=checkpoint)
 
@@ -93,6 +98,7 @@ def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode
     monkeypatch.setattr(sys, "argv", [
         "atari_rl", "run", "--config", str(config), "--protocol", "legacy",
         "--budget", "smoke", "--output", str(run_path),
+        *(["--save-learner-state"] if save_learner_state else []),
     ])
     if returncode == 1:
         with pytest.raises(subprocess.CalledProcessError) as caught:
