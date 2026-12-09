@@ -19,6 +19,7 @@ from .artifacts import cleanup_on_exit, digest, preserve_primary_error
 from .config import resolve_dqn_image_preprocessing
 from .counters import ale_counter, counter_contract, counter_window, dense_snapshot, observe_optimizer
 from .dropout import resolve_model_dropout
+from .learner_checkpoint import LEARNER_CHECKPOINT_NAME, save_learner_checkpoint
 from .model_widths import sb3_width_settings
 from .preprocessing import ATARI_CHW
 from .profiling import ProfileOptions, StageProfiler, instrument_dqn
@@ -260,5 +261,9 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
             if "actions" in effective:
                 model.atari_action_meanings = effective["actions"]
             checkpoint = save_checkpoint(model, run.path / "checkpoint.zip")
+            learner_checkpoint = save_learner_checkpoint(
+                model, run.path / LEARNER_CHECKPOINT_NAME, run_id=run.path.name,
+                config=config, protocol=effective, seeds=seeds,
+            )
 
-    run.phase("training", status="completed", checkpoint=checkpoint)
+    run.phase("training", status="completed", checkpoint=checkpoint, learner_checkpoint=learner_checkpoint)

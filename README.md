@@ -376,12 +376,39 @@ per-step learner outputs are separate work.
 
 ### Evaluate a saved checkpoint
 
-Each run directory contains `manifest.json`, `checkpoint.zip`, and `evaluation.json` when the respective phases succeed. A failed or interrupted evaluation does not invalidate an already saved checkpoint. Evaluate that checkpoint independently with a fresh output filename.
+The evaluator reads the SB3 `checkpoint.zip` through `training.checkpoint` in `manifest.json`. A failed or interrupted evaluation can be rerun from the saved checkpoint with a fresh output filename.
 
 ```sh
 uv run --frozen python -m atari_rl evaluate --run-dir runs/gate0-legacy-1 --episodes 1 --action-mode deterministic --output runs/gate0-legacy-1/reevaluation.json
 ```
 
-Use `--action-mode stochastic` for a separately labeled seeded epsilon-greedy evaluation. For TensorBoard, install with `uv sync --locked --extra diagnostics` and add `--tensorboard` to the run command. The saved model supports evaluation. It is not an exact-resume checkpoint.
+Use `--action-mode stochastic` for a separately labeled seeded epsilon-greedy evaluation. For TensorBoard, install with `uv sync --locked --extra diagnostics` and add `--tensorboard` to the run command.
+
+### Reconstruct learner state
+
+Successful training also writes `learner-state.pt`. The manifest's
+`training.learner_checkpoint` entry records its relative path, SHA-256,
+checkpoint version, checkpoint ID, and originating run ID. Version 1 records
+the model specification, effective configuration, separate online and target
+network states, Adam state, and the learner's decision, vector step, update,
+and episode counters.
+
+```python
+from atari_rl.learner_checkpoint import load_learner_checkpoint
+
+restored = load_learner_checkpoint("runs/gate0-legacy-1")
+try:
+    print(restored.sections)
+finally:
+    restored.model.get_env().close()
+```
+
+The loader verifies the checkpoint and constructs a fresh CPU DQN and environment
+before restoring the recorded state. The FP32 Assault adapter reports AMP scaler
+and fixed priors as `not_applicable`. Supplied optional state dictionaries are
+reported as `available` and returned separately as `scaler_state` and
+`fixed_prior_state`. Replay, sampler, RNG, and schedule state report
+`not_captured`. This API reconstructs the recorded learner state for inspection
+and comparison. Continuation semantics are tracked separately.
 
 See the [historical run receipt](docs/historical-assault.json) and [feature inventory](docs/feature-inventory.md). This runner and the synthetic contracts do not certify the full recurrent agent.
