@@ -15,10 +15,11 @@ from stable_baselines3.common.buffers import NStepReplayBuffer, ReplayBuffer
 from stable_baselines3.common.logger import Logger, configure
 import torch
 
-from .artifacts import cleanup_on_exit, digest, preserve_primary_error
+from .artifacts import cleanup_on_exit, digest, error_reason, preserve_primary_error
 from .config import resolve_dqn_image_preprocessing
 from .counters import ale_counter, counter_contract, counter_window, dense_snapshot, observe_optimizer
 from .dropout import resolve_model_dropout
+from .learner_checkpoint import LEARNER_CHECKPOINT_NAME, save_learner_checkpoint
 from .model_widths import sb3_width_settings
 from .preprocessing import ATARI_CHW
 from .profiling import ProfileOptions, StageProfiler, instrument_dqn
@@ -122,12 +123,12 @@ def update_statistics(decisions: int, updates: int, batch_size: int) -> dict:
 
 
 def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False,
-                    profile: ProfileOptions | None = None):
+                    profile: ProfileOptions | None = None, save_learner_state: bool = False):
     if profile is None:
-        return _train_reference(run, config, seeds, tensorboard)
+        return _train_reference(run, config, seeds, tensorboard, save_learner_state=save_learner_state)
     profiler = StageProfiler(profile, resources=ResourceTelemetry(profile.min_headroom_percent))
     try:
-        _train_reference(run, config, seeds, tensorboard, profiler)
+        _train_reference(run, config, seeds, tensorboard, profiler, save_learner_state=save_learner_state)
     except BaseException as error:
         with preserve_primary_error("write partial profile", error):
             profiler.write(run, "interrupted" if isinstance(error, KeyboardInterrupt) else "failed")
@@ -135,7 +136,7 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
     profiler.write(run, "completed")
 
 
-def _train_reference(run, config, seeds, tensorboard, profiler=None):
+def _train_reference(run, config, seeds, tensorboard, profiler=None, *, save_learner_state):
     requested = config["budget"]["decisions"]
     run.phase("training", status="running", requested_decisions=requested, decisions=0,
               vector_steps=0, optimizer_updates=0, ale_frames=None)
@@ -261,4 +262,17 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None):
                 model.atari_action_meanings = effective["actions"]
             checkpoint = save_checkpoint(model, run.path / "checkpoint.zip")
 
+    # The evaluator can use this reference even if the optional write fails.
     run.phase("training", status="completed", checkpoint=checkpoint)
+    if save_learner_state:
+        try:
+            with profiler.stage("checkpoint_io") if profiler else nullcontext():
+                learner_checkpoint = save_learner_checkpoint(
+                    model, run.path / LEARNER_CHECKPOINT_NAME, run_id=run.path.name,
+                    config=config, protocol=effective, seeds=seeds,
+                )
+        except BaseException as error:
+            with preserve_primary_error("record learner checkpoint failure", error):
+                run.phase("training", learner_checkpoint_error=error_reason(error))
+            raise
+        run.phase("training", learner_checkpoint=learner_checkpoint)

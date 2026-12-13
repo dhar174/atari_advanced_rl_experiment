@@ -27,7 +27,7 @@ def run_command(args):
     }
     with Run(args.output.resolve(), initial) as run:
         train_reference(run, config, initial["seeds"], tensorboard=args.tensorboard,
-                        profile=args.profile_options)
+                        profile=args.profile_options, save_learner_state=args.save_learner_state)
         output = run.path / "evaluation.json"
         run.phase("evaluation", status="running", path=output.name)
         try:
@@ -55,6 +55,7 @@ def main():
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--tensorboard", action="store_true", help="requires the diagnostics extra")
+    run.add_argument("--save-learner-state", action="store_true", help="also save learner-state.pt")
     run.add_argument("--profile", action="store_true", help="write bounded wall-clock profile.json")
     run.add_argument("--profile-warmup-rollouts", type=int, help="update-bearing warm-up cycles (default 2)")
     run.add_argument("--profile-rollouts", type=int, help="maximum measured rollout/update cycles (default 6)")
