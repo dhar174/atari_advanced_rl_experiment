@@ -57,14 +57,15 @@ def test_changed_checkpoint_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "returncode,status,child_receipt,save_learner_state",
+    "returncode,status,child_receipt,save_learner_state,save_replay_state",
     [
-        (0, "completed", True, False), (0, "completed", True, True),
-        (130, "interrupted", True, False), (130, "interrupted", False, False), (1, "failed", True, False),
+        (0, "completed", True, False, False), (0, "completed", True, True, False),
+        (0, "completed", True, True, True), (130, "interrupted", True, False, False),
+        (130, "interrupted", False, False, False), (1, "failed", True, False, False),
     ],
 )
 def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode, status, child_receipt,
-                                               save_learner_state):
+                                               save_learner_state, save_replay_state):
     import subprocess
     import sys
     from pathlib import Path
@@ -78,6 +79,7 @@ def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode
 
     def train(run, *_args, **kwargs):
         assert kwargs["save_learner_state"] is save_learner_state
+        assert kwargs["save_replay_state"] is save_replay_state
         (run.path / checkpoint["path"]).write_bytes(b"trained")
         run.phase("training", status="completed", decisions=64, checkpoint=checkpoint)
 
@@ -99,6 +101,7 @@ def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode
         "atari_rl", "run", "--config", str(config), "--protocol", "legacy",
         "--budget", "smoke", "--output", str(run_path),
         *(["--save-learner-state"] if save_learner_state else []),
+        *(["--save-replay-state"] if save_replay_state else []),
     ])
     if returncode == 1:
         with pytest.raises(subprocess.CalledProcessError) as caught:
@@ -118,6 +121,23 @@ def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode
         assert manifest["evaluation"]["sha256"] == digest(output)
     if returncode == 130:
         assert "130" in manifest["reason"]["message"]
+
+
+def test_cli_requires_learner_state_to_save_replay(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from atari_rl import __main__ as cli
+
+    output = tmp_path / "unused"
+    monkeypatch.setattr(sys, "argv", [
+        "atari_rl", "run", "--config", "unused.toml", "--protocol", "legacy",
+        "--budget", "smoke", "--output", str(output), "--save-replay-state",
+    ])
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    assert caught.value.code == 2
+    assert "--save-replay-state requires --save-learner-state" in capsys.readouterr().err
+    assert not output.exists()
 
 
 def test_run_exit_keeps_primary_error_if_manifest_write_fails(tmp_path, monkeypatch):
