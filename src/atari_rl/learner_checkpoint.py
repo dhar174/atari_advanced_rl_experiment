@@ -17,6 +17,10 @@ from stable_baselines3.dqn.policies import CnnPolicy
 import torch
 
 from .artifacts import cleanup_on_exit, digest, preserve_primary_error
+from .continuation_checkpoint import (
+    RNG_COVERAGE, capture_rng_state, capture_schedule_state, decode_rng_state, process_rng_state,
+    restore_schedule_state, set_process_rng_state,
+)
 from .protocol import make_env
 from .replay_checkpoint import (
     REPLAY_CHECKPOINT_NAME, REPLAY_VERSION, SAMPLER_SPEC, restore_replay_checkpoint, save_replay_checkpoint,
@@ -26,6 +30,7 @@ from .vision import SB3AtariCNN_Final
 
 CHECKPOINT_VERSION = 1
 REPLAY_LEARNER_VERSION = 2
+CONTINUATION_LEARNER_VERSION = 3
 LEARNER_CHECKPOINT_NAME = "learner-state.pt"
 MODEL_VERSION = 1
 _MODEL_ADAPTER = "assault_sb3_dqn"
@@ -57,6 +62,7 @@ class RestoredLearner:
     sections: dict[str, str]
     scaler_state: dict | None
     fixed_prior_state: dict | None
+    continuation_counters: dict | None = None
 
 
 def _json_copy(value):
@@ -104,9 +110,12 @@ def _optional_state(name, state):
 
 def save_learner_checkpoint(model: DQN, target: Path, *, run_id: str, config: dict,
                             protocol: dict, seeds: dict, scaler_state=None, fixed_prior_state=None,
-                            save_replay_state: bool = False) -> dict:
+                            save_replay_state: bool = False, save_continuation_state: bool = False,
+                            training_counts: dict | None = None) -> dict:
     """Write a final learner artifact and return its manifest reference."""
     version = REPLAY_LEARNER_VERSION if save_replay_state else CHECKPOINT_VERSION
+    if save_continuation_state:
+        version = CONTINUATION_LEARNER_VERSION
     identity = {"checkpoint_version": version, "checkpoint_id": uuid4().hex, "run_id": run_id}
     spec = _model_spec(model)
     if model.policy_kwargs["features_extractor_kwargs"] != config["model"]:
@@ -127,6 +136,11 @@ def save_learner_checkpoint(model: DQN, target: Path, *, run_id: str, config: di
             **{name: {"status": "not_captured"} for name in _DEFERRED},
         },
     }
+    if save_continuation_state:
+        payload["sections"].update(
+            rng={"status": "present", "state": capture_rng_state(model), "coverage": RNG_COVERAGE},
+            schedules={"status": "present", "state": capture_schedule_state(model, training_counts or {})},
+        )
     reference = {**identity, "path": target.name}
     replay_path = target.with_name(REPLAY_CHECKPOINT_NAME)
     try:
@@ -155,9 +169,8 @@ def _validate_version(record, label):
     version = record.get("checkpoint_version")
     if version is None:
         raise ValueError(f"{label} is missing checkpoint_version")
-    if type(version) is not int or version not in (CHECKPOINT_VERSION, REPLAY_LEARNER_VERSION):
-        raise ValueError(f"unsupported {label} checkpoint_version {version!r}; "
-                         f"expected {CHECKPOINT_VERSION} or {REPLAY_LEARNER_VERSION}")
+    if type(version) is not int or version not in (CHECKPOINT_VERSION, REPLAY_LEARNER_VERSION, CONTINUATION_LEARNER_VERSION):
+        raise ValueError(f"unsupported {label} checkpoint_version {version!r}; expected 1, 2 or 3")
     return version
 
 
@@ -205,19 +218,21 @@ def _section_availability(payload, reference, version):
             availability[name] = "not_applicable"
         else:
             raise ValueError(f"invalid availability for learner checkpoint section {name}")
+    has_continuation = version == CONTINUATION_LEARNER_VERSION
+    has_replay = version == REPLAY_LEARNER_VERSION or (has_continuation and "replay" in reference)
     for name in _DEFERRED:
-        if version == REPLAY_LEARNER_VERSION and name in ("replay", "sampler"):
+        if (has_replay and name in ("replay", "sampler")) or (has_continuation and name in ("rng", "schedules")):
             continue
         if recorded.get(name) != {"status": "not_captured"}:
             raise ValueError(f"version {version} requires {name} to be declared not_captured")
         availability[name] = "not_captured"
 
     artifact = None
-    if version == REPLAY_LEARNER_VERSION:
+    if has_replay:
         replay = _mapping(recorded.get("replay"), "checkpoint section replay")
         artifact = _mapping(replay.get("artifact"), "replay artifact reference")
         if replay.get("status") != "present" or recorded.get("sampler") != SAMPLER_SPEC:
-            raise ValueError("version 2 requires replay and the pinned uniform sampler contract")
+            raise ValueError("saved replay requires the pinned uniform sampler contract")
         if (artifact.keys() != {"path", "replay_version", "sha256"}
                 or artifact.get("path") != REPLAY_CHECKPOINT_NAME or type(artifact.get("replay_version")) is not int
                 or artifact["replay_version"] != REPLAY_VERSION or not isinstance(artifact.get("sha256"), str)
@@ -281,12 +296,15 @@ def _restore_optimizer(optimizer, state, updates):
 
 
 def load_learner_checkpoint(run_dir: str | Path, *,
-                            replay_mode: Literal["auto", "preserve", "empty"] = "auto") -> RestoredLearner:
+                            replay_mode: Literal["auto", "preserve", "empty"] = "auto",
+                            restore_rng: bool = False) -> RestoredLearner:
     """Validate a run's learner checkpoint and restore it into a new CPU DQN."""
     from .training import build_model
 
     if replay_mode not in ("auto", "preserve", "empty"):
         raise ValueError("replay_mode must be 'auto', 'preserve', or 'empty'")
+    if type(restore_rng) is not bool:
+        raise ValueError("restore_rng must be a boolean")
     run_dir = Path(run_dir)
     manifest = _mapping(json.loads((run_dir / "manifest.json").read_text()), "run manifest")
     training = _mapping(manifest.get("training"), "manifest training section")
@@ -332,8 +350,23 @@ def load_learner_checkpoint(run_dir: str | Path, *,
     if replay_mode == "preserve" and replay is None:
         raise ValueError("this learner checkpoint has no saved replay to preserve")
 
-    env, effective, _ = make_env(config["protocol"], training=True, **env_seeds)
+    prior_rng = continuation_counters = None
+    if version == CONTINUATION_LEARNER_VERSION:
+        rng = _mapping(payload["sections"].get("rng"), "checkpoint RNG section")
+        schedules = _mapping(payload["sections"].get("schedules"), "checkpoint schedules section")
+        if rng.get("status") != "present" or rng.get("coverage") != RNG_COVERAGE:
+            raise ValueError("version 3 requires the pinned CPU RNG coverage")
+        if schedules.get("status") != "present":
+            raise ValueError("version 3 requires saved schedule state")
+        saved_rng, action_rng = decode_rng_state(rng.get("state"))
+        schedule_state = _mapping(schedules.get("state"), "checkpoint schedule state")
+        prior_rng = process_rng_state()
+    elif restore_rng:
+        raise ValueError("this learner checkpoint has no saved RNG state to restore")
+
+    env = None
     try:
+        env, effective, _ = make_env(config["protocol"], training=True, **env_seeds)
         if effective != protocol:
             raise ValueError("reconstructed environment protocol or ordered actions differ from the learner checkpoint")
         with torch.random.fork_rng(devices=[]):
@@ -355,8 +388,23 @@ def load_learner_checkpoint(run_dir: str | Path, *,
             setattr(model, attr, counters[name])
         if "actions" in effective:
             model.atari_action_meanings = effective["actions"]
+        if prior_rng is not None:
+            continuation_counters = restore_schedule_state(model, schedule_state, training)
+            generator = model.action_space.np_random.bit_generator
+            if type(generator).__name__ != "PCG64":
+                raise ValueError("reconstructed action space does not use PCG64")
+            generator.state = action_rng
+            sections.update(rng="restored" if restore_rng else "available", schedules="restored",
+                            action_space_rng="restored", cuda_rng=RNG_COVERAGE["cuda"],
+                            environment_rng=RNG_COVERAGE["environment"])
+            set_process_rng_state(saved_rng if restore_rng else prior_rng)
     except BaseException as error:
-        with preserve_primary_error("close reconstruction environment", error):
-            env.close()
+        if env is not None:
+            with preserve_primary_error("close reconstruction environment", error):
+                env.close()
+        if prior_rng is not None:
+            with preserve_primary_error("restore caller RNG state", error):
+                set_process_rng_state(prior_rng)
         raise
-    return RestoredLearner(model, checkpoint_id, run_id, config, sections, optional["scaler"], optional["fixed_prior"])
+    return RestoredLearner(model, checkpoint_id, run_id, config, sections, optional["scaler"], optional["fixed_prior"],
+                           continuation_counters)

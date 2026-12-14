@@ -284,8 +284,8 @@ def test_default_training_only_publishes_sb3_checkpoint(tmp_path, monkeypatch):
     assert not (run_dir / "learner-state.pt").exists()
 
 
-@pytest.mark.parametrize("save_replay_state", [False, True])
-def test_failed_learner_state_save_leaves_sb3_checkpoint_evaluable(tmp_path, monkeypatch, save_replay_state):
+@pytest.mark.parametrize("save_mode", ["learner", "replay", "continuation"])
+def test_failed_learner_state_save_leaves_sb3_checkpoint_evaluable(tmp_path, monkeypatch, save_mode):
     config, seeds = toy_config(), seeds_for(42)
     effective = dict(config["protocol"], actions=["NOOP", "FIRE", "UP"])
     for module in (training, evaluation):
@@ -299,13 +299,17 @@ def test_failed_learner_state_save_leaves_sb3_checkpoint_evaluable(tmp_path, mon
         assert published["checkpoint"]["sha256"] == digest(run_dir / "checkpoint.zip")
         raise error
 
-    if save_replay_state:
+    if save_mode == "continuation":
+        monkeypatch.setattr(learner_checkpoint, "capture_rng_state", fail_save)
+    elif save_mode == "replay":
         monkeypatch.setattr(learner_checkpoint, "save_replay_checkpoint", fail_save)
     else:
         monkeypatch.setattr(training, "save_learner_checkpoint", fail_save)
     with pytest.raises(OSError) as caught:
         with Run(run_dir, {"config": config, "seeds": seeds}) as run:
-            training.train_reference(run, config, seeds, save_learner_state=True, save_replay_state=save_replay_state)
+            training.train_reference(run, config, seeds, save_learner_state=True,
+                                     save_replay_state=save_mode == "replay",
+                                     save_continuation_state=save_mode == "continuation")
     assert caught.value is error
 
     manifest = json.loads((run_dir / "manifest.json").read_text())
