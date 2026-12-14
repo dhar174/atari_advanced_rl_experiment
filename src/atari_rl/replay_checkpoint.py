@@ -20,7 +20,7 @@ _LAYOUT = "sb3_uniform_one_step"
 _ARRAYS = ("observations", "next_observations", "actions", "rewards", "dones", "timeouts")
 
 
-def _check_layout(replay):
+def check_replay_layout(replay):
     if (type(replay) is not ReplayBuffer or replay.device.type != "cpu" or replay.n_envs != 1
             or replay.optimize_memory_usage or not replay.handle_timeout_termination):
         raise ValueError("replay checkpoints require single-environment CPU SB3 ReplayBuffer "
@@ -34,7 +34,7 @@ def _occupied(capacity, pos, full):
 
 
 def save_replay_checkpoint(replay, target: Path, *, checkpoint_id: str, run_id: str) -> dict:
-    _check_layout(replay)
+    check_replay_layout(replay)
     rows = _occupied(replay.buffer_size, replay.pos, replay.full)
     metadata = {
         "replay_version": REPLAY_VERSION, "layout": _LAYOUT, "checkpoint_id": checkpoint_id,
@@ -55,26 +55,7 @@ def save_replay_checkpoint(replay, target: Path, *, checkpoint_id: str, run_id: 
 
 
 def _restore_arrays(archive, replay, checkpoint_id, run_id):
-    if sorted(archive.files) != sorted(("metadata", *_ARRAYS)):
-        raise ValueError("invalid replay checkpoint archive members")
-    encoded = archive["metadata"]
-    if encoded.dtype != np.uint8 or encoded.ndim != 1 or encoded.size > 4096:
-        raise ValueError("invalid replay checkpoint metadata encoding")
-    metadata = json.loads(encoded.tobytes())
-    if not isinstance(metadata, dict):
-        raise ValueError("invalid replay checkpoint metadata")
-    expected = {
-        "replay_version": REPLAY_VERSION, "layout": _LAYOUT, "checkpoint_id": checkpoint_id,
-        "run_id": run_id, "capacity_transitions": replay.buffer_size,
-    }
-    for key, value in expected.items():
-        actual = metadata.get(key)
-        if type(actual) is not type(value) or actual != value:
-            raise ValueError(f"replay checkpoint {key} does not match the reconstructed learner")
-    pos, full = metadata.get("pos"), metadata.get("full")
-    rows = _occupied(replay.buffer_size, pos, full)
-    if type(metadata.get("occupied_slots")) is not int or metadata["occupied_slots"] != rows:
-        raise ValueError("replay occupancy disagrees with ring metadata")
+    rows, pos, full = _read_metadata(archive, checkpoint_id, run_id, capacity=replay.buffer_size)
 
     for name in _ARRAYS:
         destination = getattr(replay, name)[:rows]
@@ -86,8 +67,45 @@ def _restore_arrays(archive, replay, checkpoint_id, run_id):
     replay.pos, replay.full = pos, full
 
 
+def _read_metadata(archive, checkpoint_id, run_id, *, capacity=None):
+    if sorted(archive.files) != sorted(("metadata", *_ARRAYS)):
+        raise ValueError("invalid replay checkpoint archive members")
+    encoded = archive["metadata"]
+    if encoded.dtype != np.uint8 or encoded.ndim != 1 or encoded.size > 4096:
+        raise ValueError("invalid replay checkpoint metadata encoding")
+    metadata = json.loads(encoded.tobytes())
+    if not isinstance(metadata, dict):
+        raise ValueError("invalid replay checkpoint metadata")
+    if capacity is None:
+        capacity = metadata.get("capacity_transitions")
+        if type(capacity) is not int or capacity < 1:
+            raise ValueError("invalid replay checkpoint capacity")
+    expected = {
+        "replay_version": REPLAY_VERSION, "layout": _LAYOUT, "checkpoint_id": checkpoint_id,
+        "run_id": run_id, "capacity_transitions": capacity,
+    }
+    for key, value in expected.items():
+        actual = metadata.get(key)
+        if type(actual) is not type(value) or actual != value:
+            raise ValueError(f"replay checkpoint {key} does not match the reconstructed learner")
+    pos, full = metadata.get("pos"), metadata.get("full")
+    rows = _occupied(capacity, pos, full)
+    if type(metadata.get("occupied_slots")) is not int or metadata["occupied_slots"] != rows:
+        raise ValueError("replay occupancy disagrees with ring metadata")
+
+    return rows, pos, full
+
+
 def restore_replay_checkpoint(replay, run_dir: Path, reference: dict, *, checkpoint_id: str, run_id: str):
-    _check_layout(replay)
+    check_replay_layout(replay)
+    _read_replay(run_dir, reference, lambda archive: _restore_arrays(archive, replay, checkpoint_id, run_id))
+
+
+def verify_replay_checkpoint(run_dir, reference, *, checkpoint_id, run_id, capacity):
+    _read_replay(run_dir, reference, lambda archive: _read_metadata(archive, checkpoint_id, run_id, capacity=capacity))
+
+
+def _read_replay(run_dir, reference, read):
     path = run_dir / REPLAY_CHECKPOINT_NAME
     if path.resolve().parent != run_dir.resolve():
         raise ValueError("replay checkpoint path must stay inside the run directory")
@@ -100,6 +118,6 @@ def restore_replay_checkpoint(replay, run_dir: Path, reference: dict, *, checkpo
                 raise ValueError("replay checkpoint must be a NumPy .npz archive")
             stream.seek(0)
             with np.load(stream, allow_pickle=False) as archive:
-                _restore_arrays(archive, replay, checkpoint_id, run_id)
+                read(archive)
     except (OSError, BadZipFile, EOFError, ValueError) as error:
         raise ValueError(f"cannot restore replay checkpoint {path.name}: {error}") from error

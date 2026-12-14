@@ -24,6 +24,7 @@ from .continuation_checkpoint import (
 from .protocol import make_env
 from .replay_checkpoint import (
     REPLAY_CHECKPOINT_NAME, REPLAY_VERSION, SAMPLER_SPEC, restore_replay_checkpoint, save_replay_checkpoint,
+    verify_replay_checkpoint,
 )
 from .vision import SB3AtariCNN_Final
 
@@ -63,6 +64,15 @@ class RestoredLearner:
     scaler_state: dict | None
     fixed_prior_state: dict | None
     continuation_counters: dict | None = None
+    ale: object | None = None
+
+
+def resume_capabilities(version, replay):
+    return {
+        "weights_restart": True,
+        "learner_resume": version == CONTINUATION_LEARNER_VERSION and replay is not None,
+        "exact_simulator_resume": False,
+    }
 
 
 def _json_copy(value):
@@ -162,6 +172,7 @@ def save_learner_checkpoint(model: DQN, target: Path, *, run_id: str, config: di
             with preserve_primary_error("remove unpublished replay checkpoint", error):
                 replay_path.unlink(missing_ok=True)
         raise
+    reference["resume_capabilities"] = resume_capabilities(version, reference.get("replay"))
     return reference
 
 
@@ -244,6 +255,10 @@ def _section_availability(payload, reference, version):
             raise ValueError("replay artifact does not match the manifest reference")
     elif "replay" in reference:
         raise ValueError("version 1 does not support a replay artifact reference")
+    if "resume_capabilities" in reference:
+        capabilities = _mapping(reference["resume_capabilities"], "checkpoint resume capabilities")
+        if any(type(value) is not bool for value in capabilities.values()) or capabilities != resume_capabilities(version, artifact):
+            raise ValueError("declared resume capabilities disagree with the checkpoint sections")
     return availability, optional, artifact
 
 
@@ -295,18 +310,10 @@ def _restore_optimizer(optimizer, state, updates):
     optimizer.load_state_dict(state)
 
 
-def load_learner_checkpoint(run_dir: str | Path, *,
-                            replay_mode: Literal["auto", "preserve", "empty"] = "auto",
-                            restore_rng: bool = False) -> RestoredLearner:
-    """Validate a run's learner checkpoint and restore it into a new CPU DQN."""
-    from .training import build_model
-
-    if replay_mode not in ("auto", "preserve", "empty"):
-        raise ValueError("replay_mode must be 'auto', 'preserve', or 'empty'")
-    if type(restore_rng) is not bool:
-        raise ValueError("restore_rng must be a boolean")
-    run_dir = Path(run_dir)
-    manifest = _mapping(json.loads((run_dir / "manifest.json").read_text()), "run manifest")
+def _read_checkpoint(run_dir):
+    manifest = _mapping(json.loads((run_dir / "manifest.json").read_text(encoding="utf-8")), "run manifest")
+    if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1:
+        raise ValueError("unsupported run manifest schema_version; expected 1")
     training = _mapping(manifest.get("training"), "manifest training section")
     reference = _mapping(training.get("learner_checkpoint"), "manifest training.learner_checkpoint")
     version = _validate_version(reference, "manifest learner checkpoint")
@@ -318,6 +325,41 @@ def load_learner_checkpoint(run_dir: str | Path, *,
         raise ValueError("learner checkpoint ID does not match the manifest reference")
     if not isinstance(run_id, str) or not run_id or run_id != reference.get("run_id") or run_id != manifest.get("run_id"):
         raise ValueError("learner checkpoint originating run ID does not match the manifest")
+    return training, reference, version, payload, manifest
+
+
+def verify_learner_checkpoint(run_dir, *, require_replay=False):
+    """Check committed bytes and linked metadata without allocating another replay buffer."""
+    training, ref, version, payload, manifest = _read_checkpoint(run_dir)
+    _, _, replay = _section_availability(payload, ref, version)
+    counts = _mapping(payload.get("learner_counters"), "checkpoint learner counters")
+    for name in (*_NETWORKS, "optimizer"):
+        _mapping(payload.get(f"{name}_state"), f"checkpoint {name}_state")
+    if (payload.get("config") != manifest.get("config") or payload.get("protocol") != training.get("protocol")
+            or any(counts.get(name) != training.get(field) for name, field in _MANIFEST_COUNTS.items())):
+        raise ValueError("checkpoint configuration, protocol or counters do not match its snapshot")
+    if require_replay and not resume_capabilities(version, replay)["learner_resume"]:
+        raise ValueError("recovery checkpoint needs version 3 learner state and saved replay")
+    if replay is not None:
+        verify_replay_checkpoint(run_dir, replay, checkpoint_id=ref["checkpoint_id"], run_id=ref["run_id"],
+                                 capacity=payload["config"]["budget"]["buffer_size"])
+
+
+def load_learner_checkpoint(run_dir: str | Path, *,
+                            replay_mode: Literal["auto", "preserve", "empty"] = "auto",
+                            restore_rng: bool = False, weights_restart: bool = False) -> RestoredLearner:
+    """Validate a run's learner checkpoint and restore it into a new CPU DQN."""
+    from .training import build_model
+
+    if replay_mode not in ("auto", "preserve", "empty"):
+        raise ValueError("replay_mode must be 'auto', 'preserve', or 'empty'")
+    if type(restore_rng) is not bool or type(weights_restart) is not bool:
+        raise ValueError("restore_rng and weights_restart must be booleans")
+    if weights_restart and (restore_rng or replay_mode != "auto"):
+        raise ValueError("weights_restart cannot restore replay or RNG")
+    run_dir = Path(run_dir)
+    training, reference, version, payload, manifest = _read_checkpoint(run_dir)
+    checkpoint_id, run_id = reference["checkpoint_id"], reference["run_id"]
 
     spec = _mapping(payload.get("model_spec"), "checkpoint model_spec")
     if any(type(spec.get(key)) is not type(value) or spec[key] != value for key, value in _model_identity().items()):
@@ -351,7 +393,7 @@ def load_learner_checkpoint(run_dir: str | Path, *,
         raise ValueError("this learner checkpoint has no saved replay to preserve")
 
     prior_rng = continuation_counters = None
-    if version == CONTINUATION_LEARNER_VERSION:
+    if version == CONTINUATION_LEARNER_VERSION and not weights_restart:
         rng = _mapping(payload["sections"].get("rng"), "checkpoint RNG section")
         schedules = _mapping(payload["sections"].get("schedules"), "checkpoint schedules section")
         if rng.get("status") != "present" or rng.get("coverage") != RNG_COVERAGE:
@@ -366,13 +408,20 @@ def load_learner_checkpoint(run_dir: str | Path, *,
 
     env = None
     try:
-        env, effective, _ = make_env(config["protocol"], training=True, **env_seeds)
+        env, effective, ale = make_env(config["protocol"], training=True, **env_seeds)
         if effective != protocol:
             raise ValueError("reconstructed environment protocol or ordered actions differ from the learner checkpoint")
-        with torch.random.fork_rng(devices=[]):
+        if weights_restart:
             model = build_model(env, config)
+        else:
+            with torch.random.fork_rng(devices=[]):
+                model = build_model(env, config)
         if _model_spec(model) != spec:
             raise ValueError("learner checkpoint model specification does not match the reconstructed model")
+        if weights_restart:
+            _restore_network(model.q_net, states["online_network"], "online_network")
+            model.q_net_target.load_state_dict(model.q_net.state_dict())
+            return RestoredLearner(model, checkpoint_id, run_id, config, {}, None, None, ale=ale)
         if counters["real_agent_decisions"] != counters["vector_steps"] * model.n_envs:
             raise ValueError("learner checkpoint decision and vector step counts disagree")
         for name, attr in _NETWORKS.items():
@@ -407,4 +456,4 @@ def load_learner_checkpoint(run_dir: str | Path, *,
                 set_process_rng_state(prior_rng)
         raise
     return RestoredLearner(model, checkpoint_id, run_id, config, sections, optional["scaler"], optional["fixed_prior"],
-                           continuation_counters)
+                           continuation_counters, ale)

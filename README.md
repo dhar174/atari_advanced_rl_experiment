@@ -449,4 +449,73 @@ report an error if process-global RNG restoration is requested. The pinned
 adapter runs on CPU, and emulator RNG and trajectory continuity remain separate
 from learner-state restoration.
 
+### Periodic recovery checkpoints
+
+Use `--checkpoint-every-decisions N` or `--checkpoint-every-updates N` to save
+version 3 learner state with replay during training. Each trigger is evaluated
+after a complete stock SB3 rollout and its associated optimizer updates.
+Intervals count real agent decisions or completed optimizer steps, respectively.
+If one rollout crosses several thresholds, it produces one checkpoint at its
+actual boundary. The final SB3 ZIP remains the input to independent evaluation.
+
+```sh
+uv run --frozen python -m atari_rl run \
+  --config configs/assault.toml --protocol legacy --budget smoke --seed 42 \
+  --checkpoint-every-decisions 16 --checkpoint-keep 3 --checkpoint-on-interrupt \
+  --output "$RUN_DIR"
+```
+
+Each recovery directory has a manifest, a learner file and a replay file. The
+writer flushes and verifies those components before publishing the directory and
+replacing `checkpoints/latest.json`. The durability contract assumes a local
+Linux filesystem (including the WSL Linux filesystem) with functioning
+same-filesystem rename and directory `fsync`. Use the Linux filesystem for
+recovery output on WSL. Cloud sync, network mounts and Windows-mounted paths
+have no tested durability guarantee.
+
+Each save attempt is recorded in `checkpoint-events.jsonl`. The run manifest
+summarizes the publication results and any errors. Training continues by default.
+Use `--checkpoint-failure-policy abort` to stop on a persistence failure. With
+`--checkpoint-on-interrupt`, the first Ctrl-C requests a save at the next safe
+boundary and exits with code 130. A second Ctrl-C may interrupt immediately.
+An interruption inside a partial cycle preserves the previous checkpoint.
+Interrupted runs record their status and leave evaluation pending. The run and
+profile receipts include checkpoint I/O time.
+
+Retention defaults to three validated points, plus temporary space for the next
+bundle. Corrupt candidates encountered during retention are kept for diagnosis.
+With 100,000 occupied rows, the reference replay's two observation arrays
+alone use about 5.65 GB per recovery point. Choose the cadence, retention and
+disk budget together.
+
+### Restart or resume a run
+
+```sh
+uv run --frozen python -m atari_rl resume \
+  --from "$RUN_DIR/checkpoints/latest.json" --mode learner_resume \
+  --output "$NEW_RUN_DIR"
+```
+
+| Mode | Behavior |
+| --- | --- |
+| `learner_resume` | Requires a version 3 checkpoint and intact replay. Restores both networks, Adam, learner RNG, replay, schedules and counters. Resets the environment and trains the remaining decisions of the saved horizon. A completed horizon requires an explicit weight restart for further training. |
+| `weights_restart` | Loads online weights from a compatible version 1–3 learner artifact and initializes the target from them. Starts a new budget with fresh Adam, replay, RNG and counters. |
+| `exact_simulator_resume` | Rejected for both Assault protocols. |
+
+`--from` accepts the latest pointer, an explicit published checkpoint directory,
+or a run directory with a final learner artifact. If the pointer or its replay
+is corrupt, select a specific older checkpoint directory. The new manifest records
+the parent identity, requested and achieved mode, replay policy and environment
+reset. Cumulative learner totals support checkpoint and evaluator validation,
+and R04 throughput measures work performed by the new process.
+
+Exact simulator continuation would require a verified roundtrip of ALE and its
+RNG, the environment RNG, action-repeat and no-op behavior, time limits,
+life-loss and autoreset bookkeeping, the last observation and the complete
+frame stack. A recurrent or vectorized implementation also needs each actor's
+hidden state, lane state, and applicable bootstrap head or exploration-noise
+state. The CPU Gate 1 roundtrip compares the next fixed-batch and replay-sampled
+updates in a fresh process. Its control uses the same learner inputs across
+the boundary.
+
 See the [historical run receipt](docs/historical-assault.json) and [feature inventory](docs/feature-inventory.md). This runner and the synthetic contracts do not certify the full recurrent agent.

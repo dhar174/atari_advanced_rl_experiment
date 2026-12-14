@@ -71,16 +71,17 @@ class StartKind(StrEnum):
     FRESH = "fresh"
     WARM_RESTART = "warm_restart"
     EXACT_RESUME = "exact_resume"
+    LEARNER_RESUME = "learner_resume"
 
 
 class Run:
     """Own the run's status, without confusing evaluation failure with training failure."""
 
-    def __init__(self, path: Path, initial: dict):
+    def __init__(self, path: Path, initial: dict, *, start_kind=StartKind.FRESH):
         self.path = path
         self.data = {
             **initial, "schema_version": 1, "run_id": path.name, "status": "running",
-            "start_kind": StartKind.FRESH, "started_at": now(), "ended_at": None, "reason": None,
+            "start_kind": start_kind, "started_at": now(), "ended_at": None, "reason": None,
             "training": {"status": "pending"}, "evaluation": {"status": "pending"},
         }
 
@@ -132,7 +133,7 @@ def module_identity() -> dict:
     return {p.name: digest(p) for p in sorted(Path(__file__).parent.glob("*.py"))}
 
 
-def source_identity(config_path: Path) -> dict:
+def source_identity(config_path: Path | None) -> dict:
     root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
 
     def git(*args):
@@ -142,8 +143,8 @@ def source_identity(config_path: Path) -> dict:
         "git_sha": git("rev-parse", "HEAD"),
         "git_dirty": bool(git("status", "--porcelain", "--untracked-files=normal")),
         "notebook_sha256": digest(root / "AtariCNN_EX.ipynb"),
-        "config_path": str(config_path),
-        "config_sha256": digest(config_path),
+        "config_path": str(config_path) if config_path is not None else None,
+        "config_sha256": digest(config_path) if config_path is not None else None,
         "lock_sha256": digest(root / "uv.lock"),
         "modules": module_identity(),
     }
