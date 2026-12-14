@@ -2,6 +2,7 @@ import errno
 import json
 import shutil
 
+import numpy as np
 import pytest
 import torch
 
@@ -10,6 +11,9 @@ from atari_rl.artifacts import Run, atomic_json, digest
 from atari_rl.config import seeds_for
 
 from test_profiling import Images, assert_exact, toy_config
+
+
+REPLAY_ARRAYS = ("observations", "next_observations", "actions", "rewards", "dones", "timeouts")
 
 
 @pytest.fixture(scope="module")
@@ -44,6 +48,7 @@ def test_opted_in_training_publishes_reconstructable_learner_checkpoint(trained_
     assert ref["path"] == "learner-state.pt"
     assert ref["sha256"] == digest(run_dir / ref["path"])
     assert ref["checkpoint_version"] == 1
+    assert not (run_dir / "replay-state.npz").exists()
     assert ref["run_id"] == manifest["run_id"]
 
     effective = manifest["training"]["protocol"]
@@ -83,6 +88,178 @@ def test_opted_in_training_publishes_reconstructable_learner_checkpoint(trained_
         assert model.replay_buffer.size() == 0
     finally:
         model.get_env().close()
+    with pytest.raises(ValueError, match="no saved replay"):
+        learner_checkpoint.load_learner_checkpoint(run_dir, replay_mode="preserve")
+    recovered = learner_checkpoint.load_learner_checkpoint(run_dir, replay_mode="empty")
+    try:
+        assert recovered.sections["replay"] == recovered.sections["sampler"] == "empty_recovery"
+        assert recovered.model.replay_buffer.size() == 0
+    finally:
+        recovered.model.get_env().close()
+
+
+class TimeoutImages(Images):
+    def step(self, action):
+        observation, reward, _, _, info = super().step(action)
+        timeout = self.steps % 2 == 0
+        return observation, reward, not timeout, timeout, info
+
+
+@pytest.fixture(scope="module")
+def replay_runs(tmp_path_factory):
+    root = tmp_path_factory.mktemp("replay-checkpoints")
+    runs = {}
+    for capacity in (5, 16):
+        config, seeds = toy_config(), seeds_for(42)
+        config["budget"]["buffer_size"] = capacity
+        effective = dict(config["protocol"], actions=["NOOP", "FIRE", "UP"])
+        models = []
+
+        def capture_model(env, config):
+            model = build_model(env, config)
+            models.append(model)
+            return model
+
+        build_model = training.build_model
+        run_dir = root / str(capacity)
+        with pytest.MonkeyPatch.context() as patch, Run(run_dir, {"config": config, "seeds": seeds}) as run:
+            patch.setattr(training, "make_env", lambda *_args, **_kwargs: (TimeoutImages(), effective, None))
+            patch.setattr(training, "build_model", capture_model)
+            training.train_reference(run, config, seeds, save_learner_state=True, save_replay_state=True)
+            run.phase("evaluation", status="completed")
+            run.complete()
+        runs[capacity] = run_dir, models[0]
+    return runs
+
+
+def read_replay_run(run_dir, monkeypatch):
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    effective = manifest["training"]["protocol"]
+    monkeypatch.setattr(learner_checkpoint, "make_env", lambda *_args, **_kwargs: (TimeoutImages(), effective, None))
+    return manifest, manifest["training"]["learner_checkpoint"]
+
+
+@pytest.mark.parametrize("capacity,position,full", [(5, 3, True), (16, 8, False)])
+def test_opted_in_replay_preserves_ring_and_sampler(replay_runs, monkeypatch, capacity, position, full):
+    run_dir, original = replay_runs[capacity]
+    _, ref = read_replay_run(run_dir, monkeypatch)
+    assert ref["checkpoint_version"] == 2
+    artifact = ref["replay"]
+    assert artifact["sha256"] == digest(run_dir / artifact["path"])
+    recorded = torch.load(run_dir / ref["path"], weights_only=True)["sections"]
+    assert recorded["sampler"] == {"status": "present", "algorithm": "uniform_with_replacement", "rng": "numpy_global"}
+    with np.load(run_dir / artifact["path"], allow_pickle=False) as archive:
+        assert archive["observations"].shape[0] == (capacity if full else position)
+
+    restored = learner_checkpoint.load_learner_checkpoint(run_dir)
+    before, after = original.replay_buffer, restored.model.replay_buffer
+    rng = np.random.get_state()
+    try:
+        assert restored.sections["replay"] == restored.sections["sampler"] == "restored"
+        assert restored.sections["rng"] == "not_captured"
+        assert (after.buffer_size, after.pos, after.full) == (capacity, position, full)
+        assert after.size() == before.size()
+        for name in REPLAY_ARRAYS:
+            assert_exact(getattr(before, name), getattr(after, name))
+        assert set(after.timeouts[:after.size(), 0]) == {0, 1}
+        # Give both samplers the same global stream state for this comparison.
+        np.random.seed(310)
+        expected = before.sample(24)
+        np.random.seed(310)
+        actual = after.sample(24)
+        assert_exact(expected, actual)
+        assert set(actual.dones.flatten().tolist()) == {0, 1}
+
+        obs = np.full_like(after.observations[0], 223)
+        after.add(obs, obs, np.array([0]), np.array([1.]), np.array([False]), [{}])
+        np.testing.assert_array_equal(after.observations[position], obs)
+        assert after.pos == (position + 1) % capacity
+        assert restored.model._n_updates == original._n_updates
+    finally:
+        np.random.set_state(rng)
+        restored.model.get_env().close()
+
+
+@pytest.mark.parametrize("defect,message", [
+    ("missing", "cannot restore replay checkpoint"),
+    ("corrupt", "digest mismatch"),
+    ("malformed_archive", "must be a NumPy .npz archive"),
+    ("identity", "checkpoint_id does not match"),
+    ("ring", "invalid replay ring position"),
+    ("array", "incompatible shape or dtype"),
+])
+def test_preserving_restore_rejects_bad_replay_and_empty_recovery_is_explicit(
+    replay_runs, tmp_path, monkeypatch, defect, message,
+):
+    source, original = replay_runs[5]
+    manifest, ref = read_replay_run(source, monkeypatch)
+    learner = tmp_path / ref["path"]
+    artifact = ref["replay"]
+    sidecar = tmp_path / artifact["path"]
+    shutil.copyfile(source / learner.name, learner)
+    if defect in ("corrupt", "malformed_archive"):
+        sidecar.write_bytes(b"corrupt replay bytes")
+    elif defect != "missing":
+        with np.load(source / sidecar.name, allow_pickle=False) as archive:
+            arrays = dict(archive)
+        metadata = json.loads(arrays["metadata"].tobytes())
+        if defect == "identity":
+            metadata["checkpoint_id"] = "different-learner"
+        elif defect == "ring":
+            metadata["pos"] = metadata["capacity_transitions"]
+        else:
+            arrays["actions"] = arrays["actions"].astype(np.float32)
+        arrays["metadata"] = np.frombuffer(json.dumps(metadata).encode(), dtype=np.uint8)
+        np.savez(sidecar, allow_pickle=False, **arrays)
+    if defect in ("malformed_archive", "identity", "ring", "array"):
+        artifact["sha256"] = digest(sidecar)
+        payload = torch.load(learner, weights_only=True)
+        payload["sections"]["replay"]["artifact"] = artifact
+        save_modified_payload(learner, manifest, payload)
+    else:
+        atomic_json(tmp_path / "manifest.json", manifest)
+
+    env = TimeoutImages()
+    closed = []
+    monkeypatch.setattr(env, "close", lambda: closed.append(True))
+    effective = manifest["training"]["protocol"]
+    monkeypatch.setattr(learner_checkpoint, "make_env", lambda *_args, **_kwargs: (env, effective, None))
+    for mode in ("auto", "preserve"):
+        with pytest.raises(ValueError, match=message):
+            learner_checkpoint.load_learner_checkpoint(tmp_path, replay_mode=mode)
+    assert closed == [True, True]
+
+    restored = learner_checkpoint.load_learner_checkpoint(tmp_path, replay_mode="empty")
+    try:
+        assert restored.sections["replay"] == restored.sections["sampler"] == "empty_recovery"
+        replay = restored.model.replay_buffer
+        assert (replay.pos, replay.full, replay.size()) == (0, False, 0)
+        assert restored.model._n_updates == original._n_updates
+        assert restored.model.num_timesteps == original.num_timesteps
+        assert_exact(restored.model.policy.state_dict(), original.policy.state_dict())
+        assert_exact(restored.model.policy.optimizer.state_dict(), original.policy.optimizer.state_dict())
+    finally:
+        restored.model.get_env().close()
+
+
+def test_replay_companion_is_removed_if_learner_write_fails(replay_runs, tmp_path, monkeypatch):
+    source, model = replay_runs[5]
+    manifest = json.loads((source / "manifest.json").read_text())
+    error = OSError(errno.ENOSPC, "test learner-state write failed after replay")
+    target = tmp_path / "learner-state.pt"
+
+    def fail_save(*_args, **_kwargs):
+        assert (tmp_path / "replay-state.npz").is_file()
+        raise error
+
+    monkeypatch.setattr(learner_checkpoint.torch, "save", fail_save)
+    with pytest.raises(OSError) as caught:
+        learner_checkpoint.save_learner_checkpoint(
+            model, target, run_id=manifest["run_id"], config=manifest["config"],
+            protocol=manifest["training"]["protocol"], seeds=manifest["seeds"], save_replay_state=True,
+        )
+    assert caught.value is error
+    assert not list(tmp_path.iterdir())
 
 
 def test_default_training_only_publishes_sb3_checkpoint(tmp_path, monkeypatch):
@@ -107,7 +284,8 @@ def test_default_training_only_publishes_sb3_checkpoint(tmp_path, monkeypatch):
     assert not (run_dir / "learner-state.pt").exists()
 
 
-def test_failed_learner_state_save_leaves_sb3_checkpoint_evaluable(tmp_path, monkeypatch):
+@pytest.mark.parametrize("save_replay_state", [False, True])
+def test_failed_learner_state_save_leaves_sb3_checkpoint_evaluable(tmp_path, monkeypatch, save_replay_state):
     config, seeds = toy_config(), seeds_for(42)
     effective = dict(config["protocol"], actions=["NOOP", "FIRE", "UP"])
     for module in (training, evaluation):
@@ -121,10 +299,13 @@ def test_failed_learner_state_save_leaves_sb3_checkpoint_evaluable(tmp_path, mon
         assert published["checkpoint"]["sha256"] == digest(run_dir / "checkpoint.zip")
         raise error
 
-    monkeypatch.setattr(training, "save_learner_checkpoint", fail_save)
+    if save_replay_state:
+        monkeypatch.setattr(learner_checkpoint, "save_replay_checkpoint", fail_save)
+    else:
+        monkeypatch.setattr(training, "save_learner_checkpoint", fail_save)
     with pytest.raises(OSError) as caught:
         with Run(run_dir, {"config": config, "seeds": seeds}) as run:
-            training.train_reference(run, config, seeds, save_learner_state=True)
+            training.train_reference(run, config, seeds, save_learner_state=True, save_replay_state=save_replay_state)
     assert caught.value is error
 
     manifest = json.loads((run_dir / "manifest.json").read_text())
@@ -133,6 +314,7 @@ def test_failed_learner_state_save_leaves_sb3_checkpoint_evaluable(tmp_path, mon
     assert manifest["training"]["learner_checkpoint_error"] == {"type": "OSError", "message": str(error)}
     assert "learner_checkpoint" not in manifest["training"]
     assert not (run_dir / "learner-state.pt").exists()
+    assert not (run_dir / "replay-state.npz").exists()
     output = tmp_path / "evaluation.json"
     evaluation.evaluate_checkpoint(run_dir, output, episodes=1, mode="deterministic")
     receipt = json.loads(output.read_text())

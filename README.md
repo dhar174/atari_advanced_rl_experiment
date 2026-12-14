@@ -417,4 +417,20 @@ reported as `available` and returned separately as `scaler_state` and
 `not_captured`. This API reconstructs the recorded learner state for inspection
 and comparison. Continuation semantics are tracked separately.
 
+### Save and restore replay
+
+Pass `--save-replay-state` together with `--save-learner-state` to save a version
+2 learner artifact and its digest-linked `replay-state.npz` companion. This
+supports the pinned CPU DQN's single-environment, one-step uniform replay.
+The companion records occupied slots, the ring cursor, and separate done and
+timeout flags. Replay sampling uses the process-global NumPy RNG. The artifact
+declares that RNG state is `not_captured`.
+
+`load_learner_checkpoint` restores advertised replay by default. A version 1
+checkpoint still loads for learner-state inspection. Pass
+`replay_mode="preserve"` to require saved replay, or `replay_mode="empty"` to
+deliberately recover with an empty buffer without reading the companion. The
+returned `sections` reports `restored` or `empty_recovery` for replay and the
+sampler. Missing or corrupt companions raise an error when restoring replay.
+
 See the [historical run receipt](docs/historical-assault.json) and [feature inventory](docs/feature-inventory.md). This runner and the synthetic contracts do not certify the full recurrent agent.

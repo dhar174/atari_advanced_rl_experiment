@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import pickle
+import re
 import tempfile
+from typing import Literal
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
@@ -16,10 +18,14 @@ import torch
 
 from .artifacts import cleanup_on_exit, digest, preserve_primary_error
 from .protocol import make_env
+from .replay_checkpoint import (
+    REPLAY_CHECKPOINT_NAME, REPLAY_VERSION, SAMPLER_SPEC, restore_replay_checkpoint, save_replay_checkpoint,
+)
 from .vision import SB3AtariCNN_Final
 
 
 CHECKPOINT_VERSION = 1
+REPLAY_LEARNER_VERSION = 2
 LEARNER_CHECKPOINT_NAME = "learner-state.pt"
 MODEL_VERSION = 1
 _MODEL_ADAPTER = "assault_sb3_dqn"
@@ -97,9 +103,11 @@ def _optional_state(name, state):
 
 
 def save_learner_checkpoint(model: DQN, target: Path, *, run_id: str, config: dict,
-                            protocol: dict, seeds: dict, scaler_state=None, fixed_prior_state=None) -> dict:
+                            protocol: dict, seeds: dict, scaler_state=None, fixed_prior_state=None,
+                            save_replay_state: bool = False) -> dict:
     """Write a final learner artifact and return its manifest reference."""
-    identity = {"checkpoint_version": CHECKPOINT_VERSION, "checkpoint_id": uuid4().hex, "run_id": run_id}
+    version = REPLAY_LEARNER_VERSION if save_replay_state else CHECKPOINT_VERSION
+    identity = {"checkpoint_version": version, "checkpoint_id": uuid4().hex, "run_id": run_id}
     spec = _model_spec(model)
     if model.policy_kwargs["features_extractor_kwargs"] != config["model"]:
         raise ValueError("model extractor settings do not match the learner checkpoint configuration")
@@ -119,22 +127,38 @@ def save_learner_checkpoint(model: DQN, target: Path, *, run_id: str, config: di
             **{name: {"status": "not_captured"} for name in _DEFERRED},
         },
     }
-    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
-    with cleanup_on_exit("remove temporary learner checkpoint", lambda: Path(name).unlink(missing_ok=True)):
-        with os.fdopen(fd, "wb") as stream:
-            torch.save(payload, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(name, target)
-    return {**identity, "path": target.name, "sha256": digest(target)}
+    reference = {**identity, "path": target.name}
+    replay_path = target.with_name(REPLAY_CHECKPOINT_NAME)
+    try:
+        if save_replay_state:
+            artifact = save_replay_checkpoint(model.replay_buffer, replay_path,
+                                              checkpoint_id=identity["checkpoint_id"], run_id=run_id)
+            reference["replay"] = artifact
+            payload["sections"].update(replay={"status": "present", "artifact": artifact}, sampler=SAMPLER_SPEC)
+        fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+        with cleanup_on_exit("remove temporary learner checkpoint", lambda: Path(name).unlink(missing_ok=True)):
+            with os.fdopen(fd, "wb") as stream:
+                torch.save(payload, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            reference["sha256"] = digest(Path(name))
+            os.link(name, target)
+    except BaseException as error:
+        if "replay" in reference:
+            with preserve_primary_error("remove unpublished replay checkpoint", error):
+                replay_path.unlink(missing_ok=True)
+        raise
+    return reference
 
 
 def _validate_version(record, label):
     version = record.get("checkpoint_version")
     if version is None:
         raise ValueError(f"{label} is missing checkpoint_version")
-    if type(version) is not int or version != CHECKPOINT_VERSION:
-        raise ValueError(f"unsupported {label} checkpoint_version {version!r}; expected {CHECKPOINT_VERSION}")
+    if type(version) is not int or version not in (CHECKPOINT_VERSION, REPLAY_LEARNER_VERSION):
+        raise ValueError(f"unsupported {label} checkpoint_version {version!r}; "
+                         f"expected {CHECKPOINT_VERSION} or {REPLAY_LEARNER_VERSION}")
+    return version
 
 
 def _read_payload(run_dir, reference):
@@ -166,7 +190,7 @@ def _read_payload(run_dir, reference):
         raise ValueError(f"cannot read learner checkpoint {ref.name}: {error}") from error
 
 
-def _section_availability(payload):
+def _section_availability(payload, reference, version):
     recorded = _mapping(payload.get("sections"), "checkpoint sections")
     availability = {name: "restored" for name in (*_NETWORKS, "optimizer", "learner_counters")}
     optional = {}
@@ -182,10 +206,30 @@ def _section_availability(payload):
         else:
             raise ValueError(f"invalid availability for learner checkpoint section {name}")
     for name in _DEFERRED:
+        if version == REPLAY_LEARNER_VERSION and name in ("replay", "sampler"):
+            continue
         if recorded.get(name) != {"status": "not_captured"}:
-            raise ValueError(f"version {CHECKPOINT_VERSION} requires {name} to be declared not_captured")
+            raise ValueError(f"version {version} requires {name} to be declared not_captured")
         availability[name] = "not_captured"
-    return availability, optional
+
+    artifact = None
+    if version == REPLAY_LEARNER_VERSION:
+        replay = _mapping(recorded.get("replay"), "checkpoint section replay")
+        artifact = _mapping(replay.get("artifact"), "replay artifact reference")
+        if replay.get("status") != "present" or recorded.get("sampler") != SAMPLER_SPEC:
+            raise ValueError("version 2 requires replay and the pinned uniform sampler contract")
+        if (artifact.keys() != {"path", "replay_version", "sha256"}
+                or artifact.get("path") != REPLAY_CHECKPOINT_NAME or type(artifact.get("replay_version")) is not int
+                or artifact["replay_version"] != REPLAY_VERSION or not isinstance(artifact.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"])):
+            raise ValueError("invalid replay artifact path, version, or digest")
+        manifest_artifact = reference.get("replay")
+        if (not isinstance(manifest_artifact, dict) or type(manifest_artifact.get("replay_version")) is not int
+                or manifest_artifact != artifact):
+            raise ValueError("replay artifact does not match the manifest reference")
+    elif "replay" in reference:
+        raise ValueError("version 1 does not support a replay artifact reference")
+    return availability, optional, artifact
 
 
 def _restore_network(module, state, name):
@@ -236,17 +280,21 @@ def _restore_optimizer(optimizer, state, updates):
     optimizer.load_state_dict(state)
 
 
-def load_learner_checkpoint(run_dir: str | Path) -> RestoredLearner:
+def load_learner_checkpoint(run_dir: str | Path, *,
+                            replay_mode: Literal["auto", "preserve", "empty"] = "auto") -> RestoredLearner:
     """Validate a run's learner checkpoint and restore it into a new CPU DQN."""
     from .training import build_model
 
+    if replay_mode not in ("auto", "preserve", "empty"):
+        raise ValueError("replay_mode must be 'auto', 'preserve', or 'empty'")
     run_dir = Path(run_dir)
     manifest = _mapping(json.loads((run_dir / "manifest.json").read_text()), "run manifest")
     training = _mapping(manifest.get("training"), "manifest training section")
     reference = _mapping(training.get("learner_checkpoint"), "manifest training.learner_checkpoint")
-    _validate_version(reference, "manifest learner checkpoint")
+    version = _validate_version(reference, "manifest learner checkpoint")
     payload = _read_payload(run_dir, reference)
-    _validate_version(payload, "learner checkpoint")
+    if _validate_version(payload, "learner checkpoint") != version:
+        raise ValueError("learner checkpoint version does not match the manifest reference")
     checkpoint_id, run_id = payload.get("checkpoint_id"), payload.get("run_id")
     if not isinstance(checkpoint_id, str) or not checkpoint_id or checkpoint_id != reference.get("checkpoint_id"):
         raise ValueError("learner checkpoint ID does not match the manifest reference")
@@ -280,7 +328,9 @@ def load_learner_checkpoint(run_dir: str | Path) -> RestoredLearner:
     if any(type(training.get(key)) is not int or counters[name] != training[key]
            for name, key in _MANIFEST_COUNTS.items()):
         raise ValueError("learner checkpoint counters do not match the run manifest")
-    sections, optional = _section_availability(payload)
+    sections, optional, replay = _section_availability(payload, reference, version)
+    if replay_mode == "preserve" and replay is None:
+        raise ValueError("this learner checkpoint has no saved replay to preserve")
 
     env, effective, _ = make_env(config["protocol"], training=True, **env_seeds)
     try:
@@ -295,6 +345,12 @@ def load_learner_checkpoint(run_dir: str | Path) -> RestoredLearner:
         for name, attr in _NETWORKS.items():
             _restore_network(getattr(model, attr), states[name], name)
         _restore_optimizer(model.policy.optimizer, states["optimizer"], counters["optimizer_updates"])
+        if replay_mode == "empty":
+            model.replay_buffer.reset()
+            sections.update(replay="empty_recovery", sampler="empty_recovery")
+        elif replay is not None:
+            restore_replay_checkpoint(model.replay_buffer, run_dir, replay, checkpoint_id=checkpoint_id, run_id=run_id)
+            sections.update(replay="restored", sampler="restored")
         for name, attr in _COUNTERS.items():
             setattr(model, attr, counters[name])
         if "actions" in effective:

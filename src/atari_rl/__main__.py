@@ -27,7 +27,8 @@ def run_command(args):
     }
     with Run(args.output.resolve(), initial) as run:
         train_reference(run, config, initial["seeds"], tensorboard=args.tensorboard,
-                        profile=args.profile_options, save_learner_state=args.save_learner_state)
+                        profile=args.profile_options, save_learner_state=args.save_learner_state,
+                        save_replay_state=args.save_replay_state)
         output = run.path / "evaluation.json"
         run.phase("evaluation", status="running", path=output.name)
         try:
@@ -56,6 +57,7 @@ def main():
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--tensorboard", action="store_true", help="requires the diagnostics extra")
     run.add_argument("--save-learner-state", action="store_true", help="also save learner-state.pt")
+    run.add_argument("--save-replay-state", action="store_true", help="also save replay-state.npz with learner state")
     run.add_argument("--profile", action="store_true", help="write bounded wall-clock profile.json")
     run.add_argument("--profile-warmup-rollouts", type=int, help="update-bearing warm-up cycles (default 2)")
     run.add_argument("--profile-rollouts", type=int, help="maximum measured rollout/update cycles (default 6)")
@@ -75,6 +77,8 @@ def main():
     evaluate.add_argument('--attention-dispatch', action='store_true', help='compare actual dispatch for one sample')
     args = parser.parse_args()
     if args.command == "run":
+        if args.save_replay_state and not args.save_learner_state:
+            run.error("--save-replay-state requires --save-learner-state")
         overrides = {field: value for field, value in (
             ("warmup_rollouts", args.profile_warmup_rollouts), ("rollouts", args.profile_rollouts),
             ("min_headroom_percent", args.profile_min_headroom_percent),
