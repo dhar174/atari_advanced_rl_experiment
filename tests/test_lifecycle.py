@@ -57,15 +57,16 @@ def test_changed_checkpoint_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "returncode,status,child_receipt,save_learner_state,save_replay_state",
+    "returncode,status,child_receipt,save_learner_state,save_replay_state,save_continuation_state",
     [
-        (0, "completed", True, False, False), (0, "completed", True, True, False),
-        (0, "completed", True, True, True), (130, "interrupted", True, False, False),
-        (130, "interrupted", False, False, False), (1, "failed", True, False, False),
+        (0, "completed", True, False, False, False), (0, "completed", True, True, False, False),
+        (0, "completed", True, True, True, False), (0, "completed", True, True, True, True),
+        (130, "interrupted", True, False, False, False), (130, "interrupted", False, False, False, False),
+        (1, "failed", True, False, False, False),
     ],
 )
 def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode, status, child_receipt,
-                                               save_learner_state, save_replay_state):
+                                               save_learner_state, save_replay_state, save_continuation_state):
     import subprocess
     import sys
     from pathlib import Path
@@ -80,6 +81,7 @@ def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode
     def train(run, *_args, **kwargs):
         assert kwargs["save_learner_state"] is save_learner_state
         assert kwargs["save_replay_state"] is save_replay_state
+        assert kwargs["save_continuation_state"] is save_continuation_state
         (run.path / checkpoint["path"]).write_bytes(b"trained")
         run.phase("training", status="completed", decisions=64, checkpoint=checkpoint)
 
@@ -102,6 +104,7 @@ def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode
         "--budget", "smoke", "--output", str(run_path),
         *(["--save-learner-state"] if save_learner_state else []),
         *(["--save-replay-state"] if save_replay_state else []),
+        *(["--save-continuation-state"] if save_continuation_state else []),
     ])
     if returncode == 1:
         with pytest.raises(subprocess.CalledProcessError) as caught:
@@ -123,7 +126,8 @@ def test_cli_records_evaluator_process_outcome(tmp_path, monkeypatch, returncode
         assert "130" in manifest["reason"]["message"]
 
 
-def test_cli_requires_learner_state_to_save_replay(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("flag", ["--save-replay-state", "--save-continuation-state"])
+def test_cli_requires_learner_state_for_optional_checkpoint_sections(tmp_path, monkeypatch, capsys, flag):
     import sys
 
     from atari_rl import __main__ as cli
@@ -131,12 +135,12 @@ def test_cli_requires_learner_state_to_save_replay(tmp_path, monkeypatch, capsys
     output = tmp_path / "unused"
     monkeypatch.setattr(sys, "argv", [
         "atari_rl", "run", "--config", "unused.toml", "--protocol", "legacy",
-        "--budget", "smoke", "--output", str(output), "--save-replay-state",
+        "--budget", "smoke", "--output", str(output), flag,
     ])
     with pytest.raises(SystemExit) as caught:
         cli.main()
     assert caught.value.code == 2
-    assert "--save-replay-state requires --save-learner-state" in capsys.readouterr().err
+    assert f"{flag} requires --save-learner-state" in capsys.readouterr().err
     assert not output.exists()
 
 

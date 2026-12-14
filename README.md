@@ -423,7 +423,7 @@ Pass `--save-replay-state` together with `--save-learner-state` to save a versio
 2 learner artifact and its digest-linked `replay-state.npz` companion. This
 supports the pinned CPU DQN's single-environment, one-step uniform replay.
 The companion records occupied slots, the ring cursor, and separate done and
-timeout flags. Replay sampling uses the process-global NumPy RNG. The artifact
+timeout flags. Replay sampling uses the process-global NumPy RNG. Version 2
 declares that RNG state is `not_captured`.
 
 `load_learner_checkpoint` restores advertised replay by default. A version 1
@@ -432,5 +432,21 @@ checkpoint still loads for learner-state inspection. Pass
 deliberately recover with an empty buffer without reading the companion. The
 returned `sections` reports `restored` or `empty_recovery` for replay and the
 sampler. Missing or corrupt companions raise an error when restoring replay.
+
+### Save CPU RNG and schedule state
+
+Pass `--save-continuation-state` with `--save-learner-state` to write a version 3
+learner checkpoint. Add `--save-replay-state` to preserve the replay buffer as
+well. Version 3 records Python, NumPy, Torch CPU, and action-space RNG state,
+SB3's training horizon and schedule position, and checkpoint-boundary counters.
+
+Loading version 3 restores the new learner's schedule and action-space state.
+Use `load_learner_checkpoint(run_dir, restore_rng=True)` to install the recorded
+process-global streams after reconstruction. Use this option in a dedicated
+process when comparing subsequent draws. Inspection leaves the caller's
+streams at their original positions. Version 1 and 2 support inspection and
+report an error if process-global RNG restoration is requested. The pinned
+adapter runs on CPU, and emulator RNG and trajectory continuity remain separate
+from learner-state restoration.
 
 See the [historical run receipt](docs/historical-assault.json) and [feature inventory](docs/feature-inventory.md). This runner and the synthetic contracts do not certify the full recurrent agent.
