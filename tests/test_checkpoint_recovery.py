@@ -5,12 +5,15 @@ import json
 from pathlib import Path
 import shutil
 import signal
+import struct
 import sys
+from zipfile import ZipFile
 
+import numpy as np
 import pytest
 from stable_baselines3 import DQN
 
-from atari_rl import checkpoint_store, learner_checkpoint, training
+from atari_rl import checkpoint_store, learner_checkpoint, replay_checkpoint, training
 from atari_rl.__main__ import main
 from atari_rl.artifacts import Run, digest
 from atari_rl.checkpoint_store import CheckpointPolicy, CheckpointStore, checkpoint_source
@@ -163,6 +166,77 @@ def test_failed_publication_never_loses_previous_checkpoint(cpu, tmp_path, monke
                 assert latest == old and ref == old_ref
             for point in {old, latest}:
                 learner_checkpoint.verify_learner_checkpoint(point, require_replay=True)
+            run.phase("training", status="completed")
+            finish(run)
+    finally:
+        model.get_env().close()
+
+
+@pytest.mark.parametrize(("damage", "diagnostic"), [
+    ("crc", "Bad CRC-32"),
+    ("shape", "incompatible shape or dtype"),
+    ("dtype", "incompatible shape or dtype"),
+])
+def test_corrupt_staged_replay_keeps_latest_and_previous_checkpoint(cpu, tmp_path, monkeypatch, damage, diagnostic):
+    config, seeds = cpu
+    env, protocol, _ = make_images(config["protocol"], training=True, env_seed=0, action_seed=1, observation_seed=2)
+    model = training.build_model(env, config)
+    model._total_timesteps = 8
+    observations = np.zeros((1, *model.observation_space.shape), dtype=np.uint8)
+
+    def add_row(step):
+        model.replay_buffer.add(observations, observations, np.array([0]), np.array([0.0]), np.array([False]), [{}])
+        model.num_timesteps = model._n_calls = step
+        model._update_current_progress_remaining(step, model._total_timesteps)
+        model.exploration_rate = model.exploration_schedule(model._current_progress_remaining)
+        return dict(decisions=step, vector_steps=step, optimizer_updates=0, ale_frames=None, replay_samples_drawn=0)
+
+    def damage_before_digest(path):
+        # The manifest will contain a valid digest of the damaged archive.
+        if damage == "crc":
+            with ZipFile(path) as archive:
+                member = archive.getinfo("observations.npy")
+            with path.open("r+b") as stream:
+                stream.seek(member.header_offset + 26)
+                name_length, extra_length = struct.unpack("<HH", stream.read(4))
+                offset = member.header_offset + 30 + name_length + extra_length + member.compress_size - 1
+                stream.seek(offset)
+                byte = stream.read(1)
+                stream.seek(offset)
+                stream.write(bytes([byte[0] ^ 1]))
+        else:
+            with np.load(path, allow_pickle=False) as archive:
+                contents = dict(archive)
+            values = contents["observations"]
+            contents["observations"] = values[..., :-1] if damage == "shape" else values.astype(np.int8)
+            with path.open("wb") as stream:
+                np.savez(stream, allow_pickle=False, **contents)
+        return digest(path)
+
+    try:
+        with Run(tmp_path / "publication", initial(config, seeds)) as run:
+            store = CheckpointStore(run, CheckpointPolicy("decisions", 1, keep=1))
+            store.save(add_row(1), "periodic", 1, model, config, protocol, seeds)
+            pointer = store.root / "latest.json"
+            pointer_before = pointer.read_bytes()
+            previous, _, _ = checkpoint_source(pointer)
+            previous_files = {path.name: digest(path) for path in previous.iterdir()}
+
+            monkeypatch.setattr(replay_checkpoint, "digest", damage_before_digest)
+            store.save(add_row(2), "periodic", 2, model, config, protocol, seeds)
+
+            assert pointer.read_bytes() == pointer_before
+            assert {path.name for path in store.root.iterdir()} == {"latest.json", previous.name}
+            assert {path.name: digest(path) for path in previous.iterdir()} == previous_files
+            assert store.stats["published"] == store.stats["failures"] == 1
+            assert diagnostic in store.stats["last_failure"]["reason"]["message"]
+
+            restored = learner_checkpoint.load_learner_checkpoint(previous, replay_mode="preserve")
+            try:
+                assert restored.model.num_timesteps == restored.model.replay_buffer.size() == 1
+                assert_exact(restored.model.replay_buffer.observations[:1], observations[None])
+            finally:
+                restored.model.get_env().close()
             run.phase("training", status="completed")
             finish(run)
     finally:

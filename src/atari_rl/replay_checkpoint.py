@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from math import prod
 import os
 from pathlib import Path
 import tempfile
@@ -11,6 +12,7 @@ import numpy as np
 from stable_baselines3.common.buffers import ReplayBuffer
 
 from .artifacts import cleanup_on_exit, digest
+from .preprocessing import ATARI_CHW
 
 
 REPLAY_CHECKPOINT_NAME = "replay-state.npz"
@@ -102,7 +104,44 @@ def restore_replay_checkpoint(replay, run_dir: Path, reference: dict, *, checkpo
 
 
 def verify_replay_checkpoint(run_dir, reference, *, checkpoint_id, run_id, capacity):
-    _read_replay(run_dir, reference, lambda archive: _read_metadata(archive, checkpoint_id, run_id, capacity=capacity))
+    """Validate the pinned single-environment Atari replay without loading its arrays."""
+    def verify(archive):
+        rows, _, _ = _read_metadata(archive, checkpoint_id, run_id, capacity=capacity)
+        for name in _ARRAYS:
+            if name in ("observations", "next_observations"):
+                shape, dtype = (rows, 1, *ATARI_CHW), np.dtype(np.uint8)
+            elif name == "actions":
+                shape, dtype = (rows, 1, 1), np.dtype(np.int64)
+            else:
+                shape, dtype = (rows, 1), np.dtype(np.float32)
+            _verify_array_member(archive.zip, name, shape, dtype)
+
+    _read_replay(run_dir, reference, verify)
+
+
+def _verify_array_member(archive, name, expected_shape, expected_dtype):
+    try:
+        with archive.open(f"{name}.npy") as member:
+            version = np.lib.format.read_magic(member)
+            if version == (1, 0):
+                shape, _, dtype = np.lib.format.read_array_header_1_0(member)
+            elif version == (2, 0):
+                shape, _, dtype = np.lib.format.read_array_header_2_0(member)
+            else:
+                raise ValueError(f"replay checkpoint {name} has unsupported NumPy format {version}")
+            if shape != expected_shape or dtype != expected_dtype:
+                raise ValueError(f"replay checkpoint {name} has incompatible shape or dtype")
+            # NumPy opens NPZ members lazily. Drain the payload to force the ZIP
+            # CRC check while keeping memory independent of replay capacity.
+            remaining = prod(shape) * dtype.itemsize
+            while chunk := member.read(1024 * 1024):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    break
+            if remaining != 0:
+                raise ValueError(f"replay checkpoint {name} has incompatible payload size")
+    except KeyError as error:
+        raise ValueError(f"replay checkpoint is missing required array {name}") from error
 
 
 def _read_replay(run_dir, reference, read):
