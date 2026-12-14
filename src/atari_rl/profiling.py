@@ -301,6 +301,8 @@ class StageProfiler:
             receipt["resources"] = self.resources.report()
         if "counters" in run.data["training"]:
             receipt["counters"] = run.data["training"]["counters"]
+        if "recovery_checkpoints" in run.data["training"]:
+            receipt["recovery_checkpoint_io"] = run.data["training"]["recovery_checkpoints"]
         if self.options.operators:
             interval = self._operator_interval or dict(status="not_measured", reason="no_eligible_steady_cycle")
             recorded = self._operator_recorder is not None and self._operator_recorder.profiler is not None
@@ -317,16 +319,18 @@ class StageProfiler:
 
 
 @contextmanager
-def instrument_dqn(model: dqn.DQN, profile: StageProfiler):
+def instrument_dqn(model: dqn.DQN, profile: StageProfiler, *, checkpoint_boundary=None):
     """Wrap pinned call sites without copying SB3's train or collect loops."""
     if not _SB3_INSTRUMENTATION.acquire(blocking=False):
         raise RuntimeError("only one SB3 training profiler can be installed per process")
     try:
         with ExitStack() as patches:
-            complete_cycle = _install(model, profile, patches)
+            complete_cycle = _install(model, profile, patches, checkpoint_boundary)
             try:
                 yield
                 complete_cycle()
+                if checkpoint_boundary is not None:
+                    checkpoint_boundary()
                 profile.finish()
             except BaseException as error:
                 try:
@@ -338,7 +342,7 @@ def instrument_dqn(model: dqn.DQN, profile: StageProfiler):
         _SB3_INSTRUMENTATION.release()
 
 
-def _install(model, profile, patches):
+def _install(model, profile, patches, checkpoint_boundary):
     role = ContextVar("sb3_profiling_role", default=None)
     device = torch.device(model.device)
     if profile.resources is not None:
@@ -407,6 +411,8 @@ def _install(model, profile, patches):
     def rollout(fn, args, kwargs):
         nonlocal pending
         complete_cycle()
+        if checkpoint_boundary is not None:
+            checkpoint_boundary()
         # Reference SB3 uses step-frequency rollouts without early-stop callbacks.
         env, frequency = args[0], kwargs["train_freq"]
         update = (model.gradient_steps != 0

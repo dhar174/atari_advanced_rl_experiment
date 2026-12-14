@@ -16,15 +16,19 @@ from stable_baselines3.common.logger import Logger, configure
 import torch
 
 from .artifacts import cleanup_on_exit, digest, error_reason, preserve_primary_error
+from .checkpoint_boundary import RecoveryBoundary
+from .checkpoint_store import CheckpointStore
 from .config import resolve_dqn_image_preprocessing
+from .continuation_checkpoint import process_rng_state, set_process_rng_state
 from .counters import ale_counter, counter_contract, counter_window, dense_snapshot, observe_optimizer
 from .dropout import resolve_model_dropout
-from .learner_checkpoint import LEARNER_CHECKPOINT_NAME, save_learner_checkpoint
+from .learner_checkpoint import LEARNER_CHECKPOINT_NAME, load_learner_checkpoint, save_learner_checkpoint
 from .model_widths import sb3_width_settings
 from .preprocessing import ATARI_CHW
 from .profiling import ProfileOptions, StageProfiler, instrument_dqn
 from .protocol import make_env
 from .resources import ResourceTelemetry
+from .replay_checkpoint import check_replay_layout
 from .vision import SB3AtariCNN_Final
 
 
@@ -124,18 +128,20 @@ def update_statistics(decisions: int, updates: int, batch_size: int) -> dict:
 
 def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False,
                     profile: ProfileOptions | None = None, save_learner_state: bool = False,
-                    save_replay_state: bool = False, save_continuation_state: bool = False):
+                    save_replay_state: bool = False, save_continuation_state: bool = False,
+                    checkpoint_policy=None, resume_source=None):
     if save_replay_state and not save_learner_state:
         raise ValueError("replay checkpoint saving requires learner-state saving")
     if save_continuation_state and not save_learner_state:
         raise ValueError("continuation checkpoint saving requires learner-state saving")
+    options = dict(save_learner_state=save_learner_state, save_replay_state=save_replay_state,
+                   save_continuation_state=save_continuation_state, checkpoint_policy=checkpoint_policy,
+                   resume_source=resume_source)
     if profile is None:
-        return _train_reference(run, config, seeds, tensorboard, save_learner_state=save_learner_state,
-                                save_replay_state=save_replay_state, save_continuation_state=save_continuation_state)
+        return _train_reference(run, config, seeds, tensorboard, **options)
     profiler = StageProfiler(profile, resources=ResourceTelemetry(profile.min_headroom_percent))
     try:
-        _train_reference(run, config, seeds, tensorboard, profiler, save_learner_state=save_learner_state,
-                         save_replay_state=save_replay_state, save_continuation_state=save_continuation_state)
+        _train_reference(run, config, seeds, tensorboard, profiler, **options)
     except BaseException as error:
         with preserve_primary_error("write partial profile", error):
             profiler.write(run, "interrupted" if isinstance(error, KeyboardInterrupt) else "failed")
@@ -144,15 +150,35 @@ def train_reference(run, config: dict, seeds: dict, *, tensorboard: bool = False
 
 
 def _train_reference(run, config, seeds, tensorboard, profiler=None, *, save_learner_state, save_replay_state,
-                     save_continuation_state):
+                     save_continuation_state, checkpoint_policy, resume_source):
     requested = config["budget"]["decisions"]
     run.phase("training", status="running", requested_decisions=requested, decisions=0,
               vector_steps=0, optimizer_updates=0, ale_frames=None)
     seed_process(seeds, "train")
-    env, effective, ale = make_env(config["protocol"], training=True, env_seed=seeds["train_env"],
-                                   action_seed=seeds["train_action"], observation_seed=seeds["train_observation"])
+    model = restored = resume_rng = None
+    inherited_decisions = inherited_updates = 0
+    inherited_frames = inherited_samples = 0
+    if resume_source is None:
+        env, effective, ale = make_env(config["protocol"], training=True, env_seed=seeds["train_env"],
+                                       action_seed=seeds["train_action"], observation_seed=seeds["train_observation"])
+    else:
+        source, mode, effective = resume_source
+        learner_resume = mode == "learner_resume"
+        prior_rng = process_rng_state()
+        restored = load_learner_checkpoint(
+            source, replay_mode="preserve" if learner_resume else "auto",
+            restore_rng=learner_resume, weights_restart=not learner_resume,
+        )
+        model = restored.model
+        env, ale = model.get_env(), restored.ale
+        if learner_resume:
+            resume_rng = process_rng_state()
+            set_process_rng_state(prior_rng)
+            inherited_decisions, inherited_updates = model.num_timesteps, model._n_updates
+            inherited_frames = restored.continuation_counters["emulator_frames"]
+            inherited_samples = restored.continuation_counters["sampled_transitions"]
     frames = ale_counter(ale)
-    model = logger = None
+    logger = None
     tally = None
     walls = (None, None)
     learned = False
@@ -161,7 +187,7 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None, *, save_lea
     def report():
         after_frames = frames.read()
         lanes = model.n_envs if model is not None else getattr(env, "num_envs", 1)
-        decisions = model.num_timesteps if model is not None else 0
+        decisions = model.num_timesteps - inherited_decisions if model is not None else 0
         updates = tally.completed if tally is not None else 0
         sampled = sample_source = None
         if profiler is not None:
@@ -197,13 +223,56 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None, *, save_lea
         whole = final_counters["windows"]["whole_training"]
         counts, rates = whole["counts"], whole["rates"]
         loss = logger.last_loss if logger is not None else None
-        run.phase("training", counters=final_counters, decisions=counts["real_agent_decisions"],
-                  vector_steps=counts["vector_steps"], optimizer_updates=counts["optimizer_updates"],
-                  ale_frames=counts["emulator_frames"], ale_frames_include_reset_work=True,
+        run.phase("training", counters=final_counters, **cumulative(counts), ale_frames_include_reset_work=True,
                   last_loss=loss if loss is not None and math.isfinite(loss) else None,
                   optimizer_updates_per_decision=rates["optimizer_updates_per_real_decision"],
-                  replay_samples_drawn=counts["sampled_transitions"],
                   replay_samples_per_decision=rates["sampled_transitions_per_real_decision"])
+
+    def cumulative(counts):
+        def add(base, current):
+            return None if base is None or current is None else base + current
+
+        lanes = model.n_envs if model is not None else 1
+        return dict(decisions=inherited_decisions + counts["real_agent_decisions"],
+                    vector_steps=inherited_decisions // lanes + counts["vector_steps"],
+                    optimizer_updates=inherited_updates + counts["optimizer_updates"],
+                    ale_frames=add(inherited_frames, counts["emulator_frames"]),
+                    replay_samples_drawn=add(inherited_samples, counts["sampled_transitions"]))
+
+    def save_recovery(trigger):
+        # This hook is entered after SB3 has completed the previous update.
+        if model.num_timesteps == inherited_decisions:
+            if trigger == "interrupt":
+                run.phase("training", interruption_checkpoint="skipped_no_new_decisions")
+            return
+        if model.num_timesteps == store.last_decisions:
+            if trigger == "interrupt":
+                run.phase("training", interruption_checkpoint="existing_checkpoint_at_boundary")
+            return
+        decisions, updates = model.num_timesteps, model._n_updates
+        threshold = store.due(dict(decisions=decisions, optimizer_updates=updates)) if trigger == "periodic" else None
+        if trigger == "periodic" and threshold is None:
+            return
+        counts = cumulative(dict(
+            real_agent_decisions=decisions - inherited_decisions,
+            vector_steps=model._n_calls - inherited_decisions // model.n_envs,
+            optimizer_updates=updates - inherited_updates, emulator_frames=frames.read(),
+            sampled_transitions=(updates - inherited_updates) * model.batch_size,
+        ))
+        with profiler.stage("checkpoint_io") if profiler else nullcontext():
+            store.save(counts, trigger, threshold, model, config, effective, seeds)
+
+    def record_resume():
+        sections = restored.sections if resume_rng is not None else {
+            "online_network": "restored", "target_network": "initialized_from_online",
+            "optimizer": "restarted", "rng": "restarted", "action_space_rng": "restarted",
+            "schedules": "restarted", "replay": "empty", "sampler": "restarted",
+        }
+        run.data["resume"].update(achieved_mode=mode, environment_reset=True, sections=sections,
+                                  original_horizon=requested, inherited_decisions=inherited_decisions,
+                                  inherited_updates=inherited_updates, inherited_ale_frames=inherited_frames,
+                                  inherited_replay_samples=inherited_samples)
+        run.flush()
 
     def close_logger():
         if logger is not None:
@@ -216,9 +285,19 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None, *, save_lea
         cleanup_on_exit("finalize training counters", finalize_counters),
     ):
         run.phase("training", protocol=effective)
+        if resume_rng is not None and (model._total_timesteps != requested or inherited_decisions >= requested
+                                       or inherited_decisions % model.train_freq.frequency):
+            raise ValueError("learner resume requires an unexhausted original horizon and a complete rollout boundary")
+        if checkpoint_policy is not None:
+            # A recovery policy always requires replay that this adapter can preserve.
+            if model is not None:
+                check_replay_layout(model.replay_buffer)
         if profiler is not None:
             profiler.capture_memory("model_construction", "before")
-        model = build_model(env, config)
+        if model is None:
+            model = build_model(env, config)
+            if checkpoint_policy is not None:
+                check_replay_layout(model.replay_buffer)
         if profiler is not None:
             profiler.capture_storage(model, "initial")
             profiler.capture_memory("model_construction", "after")
@@ -236,24 +315,42 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None, *, save_lea
         if profiler is not None:
             profiler.counter_frames = frames
             profiler.counter_lanes = model.n_envs
-        with observe_optimizer(model.policy.optimizer) as tally, (
-            instrument_dqn(model, profiler) if profiler is not None else nullcontext()
-        ):
+        store = CheckpointStore(run, checkpoint_policy) if checkpoint_policy is not None else None
+        if store is not None:
+            store.due(dict(decisions=inherited_decisions, optimizer_updates=inherited_updates))
+        boundary = RecoveryBoundary(store=store, profiler=profiler, save=save_recovery, rng=resume_rng,
+                                    on_start=record_resume if restored is not None else None)
+        boundary_hook = boundary.completed_cycle if store is not None else None
+        learn_options = {}
+        if store is not None or restored is not None:
+            learn_options["callback"] = boundary
+        if resume_rng is not None:
+            learn_options["reset_num_timesteps"] = False
+        with observe_optimizer(model.policy.optimizer) as tally, boundary.defer_interrupt():
             start_ns = perf_counter_ns()
             try:
-                model.learn(total_timesteps=requested)
+                with (instrument_dqn(model, profiler, checkpoint_boundary=boundary_hook)
+                      if profiler is not None else nullcontext()):
+                    model.learn(total_timesteps=requested - inherited_decisions, **learn_options)
+                if store is not None and profiler is None:
+                    boundary.completed_cycle()
                 learned = True
+            except KeyboardInterrupt as error:
+                if store is not None and not boundary.handled_interrupt:
+                    with preserve_primary_error("record unsafe checkpoint boundary", error):
+                        run.phase("training", interruption_checkpoint="skipped_no_completed_boundary")
+                raise
             finally:
                 walls = start_ns, perf_counter_ns()
         if profiler is not None:
             profiler.advance("finalization")
             profiler.capture_storage(model, "final")
-        if model.num_timesteps != requested or model._n_updates <= 0:
+        if model.num_timesteps != requested or tally.completed <= 0:
             raise RuntimeError("training did not reach the requested horizon with an optimizer update")
-        if tally.completed != model._n_updates:
+        if tally.completed != model._n_updates - inherited_updates:
             raise RuntimeError("completed optimizer steps disagree with SB3's learner update count")
         if profiler is not None and (profiler.counts["optimizer_updates"] != tally.completed
-                                     or profiler.counts["real_agent_decisions"] != model.num_timesteps):
+                                     or profiler.counts["real_agent_decisions"] != model.num_timesteps - inherited_decisions):
             raise RuntimeError("profile counters disagree with completed training operations")
         if any(not p.isfinite().all().item() for net in (model.q_net, model.q_net_target) for p in net.parameters()):
             raise FloatingPointError("nonfinite checkpoint parameters")
@@ -279,7 +376,8 @@ def _train_reference(run, config, seeds, tensorboard, profiler=None, *, save_lea
                     model, run.path / LEARNER_CHECKPOINT_NAME, run_id=run.path.name,
                     config=config, protocol=effective, seeds=seeds, save_replay_state=save_replay_state,
                     save_continuation_state=save_continuation_state,
-                    training_counts=counters["windows"]["whole_training"]["counts"],
+                    training_counts=dict(emulator_frames=run.data["training"]["ale_frames"],
+                                         sampled_transitions=run.data["training"]["replay_samples_drawn"]),
                 )
         except BaseException as error:
             with preserve_primary_error("record learner checkpoint failure", error):

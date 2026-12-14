@@ -128,7 +128,7 @@ def test_start_vocabulary_and_observed_ratios():
     from atari_rl.artifacts import StartKind
     from atari_rl.training import update_statistics
 
-    assert {item.value for item in StartKind} == {"fresh", "warm_restart", "exact_resume"}
+    assert {item.value for item in StartKind} == {"fresh", "warm_restart", "learner_resume", "exact_resume"}
     assert update_statistics(64, 8, 32) == {
         "optimizer_updates_per_decision": 0.125,
         "replay_samples_drawn": 256,
