@@ -11,12 +11,20 @@ class SB3LogSink:
         self._logger = logger
 
     def __call__(self, event: RunEvent) -> None:
-        self._logger.record("run/event", event.kind)
-        if event.outcome is not None:
-            self._logger.record("run/outcome", event.outcome)
-        for name, value in event.counters.items():
-            self._logger.record(f"counters/{name}", value)
-        self._logger.record("replay/sequences", event.replay_sequences)
-        for name, value in event.scalars.items():
-            self._logger.record(f"{event.kind}/{name}", value)
-        self._logger.dump(step=event.counters["real_agent_decisions"])
+        logger = self._logger
+        try:
+            logger.record("run/event", event.kind)
+            if event.outcome is not None:
+                logger.record("run/outcome", event.outcome)
+            for name, value in event.counters.items():
+                logger.record(f"counters/{name}", value)
+            logger.record("replay/sequences", event.replay_sequences)
+            for name, value in event.scalars.items():
+                logger.record(f"{event.kind}/{name}", value)
+            logger.dump(step=event.counters["real_agent_decisions"])
+        finally:
+            # SB3 2.7.1 clears these buffers after a successful enabled dump.
+            # A failed or disabled dump must not leak values to the next event.
+            logger.name_to_value.clear()
+            logger.name_to_count.clear()
+            logger.name_to_excluded.clear()

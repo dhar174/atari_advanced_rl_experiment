@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from sb3_contrib import QRDQN
 from stable_baselines3 import DQN
-from stable_baselines3.common.logger import KVWriter, configure
+from stable_baselines3.common.logger import DISABLED, INFO, KVWriter, Logger, configure
 from stable_baselines3.common.vec_env import DummyVecEnv
 import torch
 
@@ -242,6 +242,46 @@ def test_checkpoint_failure_emits_no_completed_checkpoint():
             run.checkpoint(fail_write)
     assert [event.kind for event in events] == ["run_start", "run_end"]
     assert events[-1].outcome == "failed"
+
+
+def test_failed_logger_write_cannot_leak_metrics_into_run_end():
+    failure = OSError("collection log failed")
+    rows = []
+
+    class FailOnce(StepRecorder):
+        def write(self, key_values, key_excluded, step=0):
+            if key_values["run/event"] == "collection":
+                raise failure
+            rows.append(dict(key_values))
+
+    learner = build_diagnostic(SMOKE)
+    logger = Logger(None, [FailOnce()])
+    try:
+        with pytest.raises(ObserverError, match="collection") as caught:
+            with ObservedRun(learner, (SB3LogSink(logger),)) as run:
+                run.collect()
+        assert caught.value.__cause__ is failure
+        assert learner.counters.collected_sequences == 1
+        assert [row["run/event"] for row in rows] == ["run_start", "run_end"]
+        assert rows[-1]["run/outcome"] == "failed"
+        assert rows[-1]["counters/real_agent_decisions"] == SMOKE.sequence_length
+        assert "collection/decisions" not in rows[-1]
+        assert not logger.name_to_value and not logger.name_to_count and not logger.name_to_excluded
+    finally:
+        logger.close()
+
+
+def test_disabled_logging_drops_pending_samples():
+    logger = Logger(None, [StepRecorder()])
+    try:
+        logger.set_level(DISABLED)
+        with ObservedRun(build_diagnostic(SMOKE), (SB3LogSink(logger),)) as run:
+            run.collect()
+            assert not logger.name_to_value
+            logger.set_level(INFO)
+        assert logger.output_formats[0].steps == [SMOKE.sequence_length]
+    finally:
+        logger.close()
 
 
 def test_run_end_observer_failure_does_not_disappear():

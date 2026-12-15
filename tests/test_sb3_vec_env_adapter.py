@@ -4,7 +4,9 @@ from importlib.metadata import version
 import gymnasium as gym
 import numpy as np
 import pytest
-from stable_baselines3.common.vec_env import DummyVecEnv, VecFrameStack, VecTransposeImage
+from stable_baselines3.common.vec_env import (
+    DummyVecEnv, VecEnvWrapper, VecFrameStack, VecMonitor, VecNormalize, VecTransposeImage,
+)
 
 from atari_rl.adapters.sb3_env import SB3VecEnvAdapter
 
@@ -92,10 +94,61 @@ def test_wrapped_images_keep_chw_and_final_stack_separate():
         env.close()
 
 
+def test_wrapper_owned_reset_info_is_preserved():
+    class ResetMetadata(VecEnvWrapper):
+        def reset(self):
+            observations = self.venv.reset()
+            self.reset_infos = [{"source": "wrapper reset"}]
+            return observations
+
+        def step_wait(self):
+            observations, rewards, dones, infos = self.venv.step_wait()
+            self.reset_infos = [{"source": "wrapper autoreset"}]
+            return observations, rewards, dones, infos
+
+    source = ResetMetadata(DummyVecEnv([lambda: SentinelEnv(truncated=True)]))
+    env = VecTransposeImage(VecFrameStack(source, n_stack=4, channels_order="last"))
+    try:
+        bridge = SB3VecEnvAdapter(env)
+        reset = bridge.reset()
+        step = bridge.step(np.array([0]))
+        assert reset.infos == ({"source": "wrapper reset"},)
+        assert step.autoreset_infos == ({"source": "wrapper autoreset"},)
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("monitor", [False, True])
+@pytest.mark.parametrize("normalize", [False, True])
+def test_vecnormalize_reports_effective_non_image_dtype(monitor, normalize):
+    class FloatEnv(SentinelEnv):
+        observation_space = gym.spaces.Box(-255, 255, (4,), dtype=np.float64)
+
+        def _observation(self, value):
+            return np.full(self.observation_space.shape, value, dtype=np.float64)
+
+    env = VecNormalize(DummyVecEnv([lambda: FloatEnv(terminated=True)]),
+                       norm_obs=normalize, norm_reward=False)
+    if monitor:
+        env = VecMonitor(env)
+    try:
+        bridge = SB3VecEnvAdapter(env)
+        reset = bridge.reset(seed=42)
+        expected = np.dtype("float32" if normalize else "float64")
+        assert bridge.spec.observation_dtype == reset.observations.dtype == expected
+        assert reset.infos == ({"reset_count": 1, "seed": 42},)
+        step = bridge.step(np.array([1]))
+        assert step.observations.dtype == step.terminal_observations[0].dtype == expected
+        assert step.terminated.tolist() == [True]
+    finally:
+        env.close()
+
+
 @pytest.mark.parametrize("actions", [
     [0, 0, 0, 0], np.zeros((4, 1), dtype=np.int64), np.zeros(3, dtype=np.int64),
     np.zeros(4, dtype=np.float32), np.zeros(4, dtype=bool), np.array([0, 0, -1, 0]),
-    np.array([0, 0, 0, 3]),
+    np.array([0, 0, 0, 3]), np.zeros(4, dtype="timedelta64[ms]"),
+    np.array(["NaT"] * 4, dtype="timedelta64[ms]"),
 ])
 def test_invalid_actions_do_not_step_backend(lanes, actions):
     env, instances = lanes
@@ -153,6 +206,31 @@ def test_missing_final_observation_is_explicit_even_on_done(lanes, monkeypatch):
     assert batch.dones[0] and batch.terminated[0]
     assert batch.terminal_observations[0] is None
     assert batch.observations[0, 0, 0, 0] == 20
+
+
+@pytest.mark.parametrize("invalid_at", ["reset", "active", "autoreset", "terminal"])
+def test_float_observations_must_be_finite(invalid_at):
+    class InvalidFloatEnv(SentinelEnv):
+        observation_space = gym.spaces.Box(0, 255, (6, 6, 1), dtype=np.float32)
+
+        def _observation(self, value):
+            bad = {"reset": 10, "autoreset": 20, "active": 80, "terminal": 80}
+            return np.full(self.observation_space.shape, np.inf if value == bad[invalid_at] else value,
+                           dtype=np.float32)
+
+    env = DummyVecEnv([lambda: InvalidFloatEnv(terminated=invalid_at in ("autoreset", "terminal"))])
+    try:
+        bridge = SB3VecEnvAdapter(env)
+        if invalid_at == "reset":
+            with pytest.raises(ValueError, match="finite observations"):
+                bridge.reset()
+        else:
+            bridge.reset()
+            name = "terminal observation" if invalid_at == "terminal" else "observations"
+            with pytest.raises(ValueError, match=f"finite {name}"):
+                bridge.step(np.array([0]))
+    finally:
+        env.close()
 
 
 def test_reject_nonvector_or_incompatible_spaces(lanes, monkeypatch):

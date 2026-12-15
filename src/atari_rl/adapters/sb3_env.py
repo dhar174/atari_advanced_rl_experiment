@@ -5,7 +5,7 @@ from numbers import Integral
 
 from gymnasium import spaces
 import numpy as np
-from stable_baselines3.common.vec_env import VecEnv, VecEnvWrapper
+from stable_baselines3.common.vec_env import VecEnv, VecFrameStack, VecMonitor, VecNormalize, VecTransposeImage
 
 
 @dataclass(frozen=True)
@@ -49,14 +49,19 @@ class SB3VecEnvAdapter:
         if type(env.num_envs) is not int or env.num_envs < 1:
             raise ValueError("expected a positive VecEnv lane count")
         self._env = env
-        # SB3's frame-stack and transpose wrappers delegate reset without
-        # updating their own reset_infos list.
+        # These pinned wrappers delegate reset without populating reset_infos.
         provider = env
-        while isinstance(provider, VecEnvWrapper):
+        while type(provider) in (VecFrameStack, VecMonitor, VecNormalize, VecTransposeImage):
             provider = provider.venv
         self._reset_info_source = provider
+        output = env
+        while type(output) is VecMonitor:
+            output = output.venv
+        # VecNormalize emits float32 when enabled even for some Box spaces
+        # whose advertised dtype is still float64.
+        dtype = np.dtype("float32") if type(output) is VecNormalize and output.norm_obs else env.observation_space.dtype
         self.spec = VecEnvSpec(env.num_envs, env.observation_space.shape,
-                               env.observation_space.dtype, int(actions.n))
+                               dtype, int(actions.n))
 
     def _observation(self, value: object, *, batched: bool) -> np.ndarray:
         shape = self.spec.observation_shape
@@ -66,6 +71,9 @@ class SB3VecEnvAdapter:
         if not isinstance(value, np.ndarray) or value.shape != shape or value.dtype != dtype:
             name = "observations" if batched else "terminal observation"
             raise ValueError(f"expected {name} with shape {shape} and dtype {dtype}")
+        if dtype.kind == "f" and not np.isfinite(value).all():
+            name = "observations" if batched else "terminal observation"
+            raise ValueError(f"expected finite {name}")
         return value
 
     def _infos(self, values: object, *, name: str) -> tuple[dict, ...]:
@@ -85,7 +93,7 @@ class SB3VecEnvAdapter:
     def step(self, actions: np.ndarray) -> VectorStep:
         shape = (self.spec.num_envs,)
         if (not isinstance(actions, np.ndarray) or actions.shape != shape
-                or not np.issubdtype(actions.dtype, np.integer)):
+                or actions.dtype.kind not in ("i", "u")):
             raise ValueError(f"expected one integer action per VecEnv lane with shape {shape}")
         if ((actions < 0) | (actions >= self.spec.action_count)).any():
             raise ValueError("action index is outside the Discrete action space")
