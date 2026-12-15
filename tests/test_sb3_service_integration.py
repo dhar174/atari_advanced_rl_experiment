@@ -202,12 +202,18 @@ def test_partial_collection_preserves_workload_error_and_terminal_counters():
         if event.kind == "run_end":
             raise RuntimeError("observer end fault")
 
+    def second_broken_end(event):
+        if event.kind == "run_end":
+            raise ValueError("second observer end fault")
+
     learner.collector = fail_second
     with pytest.raises(OSError) as caught:
-        with ObservedRun(learner, (broken_end, events.append)) as run:
+        with ObservedRun(learner, (broken_end, second_broken_end, events.append)) as run:
             run.collect(2)
     assert caught.value is primary
     assert any("publish run_end" in note for note in primary.__notes__)
+    assert any("RuntimeError: observer end fault" in note for note in primary.__notes__)
+    assert any("ValueError: second observer end fault" in note for note in primary.__notes__)
     assert [event.kind for event in events] == ["run_start", "run_end"]
     assert events[-1].outcome == "failed" and events[-1].replay_sequences == 1
     assert events[-1].counters["real_agent_decisions"] == SMOKE.sequence_length

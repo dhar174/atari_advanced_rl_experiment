@@ -87,7 +87,16 @@ class ObservedRun(Generic[Item, Sample]):
     def __exit__(self, exc_type, error, traceback) -> None:
         try:
             with preserve_primary_error("publish run_end", error):
-                self._publish("run_end", outcome="failed" if error is not None else "completed")
+                try:
+                    self._publish("run_end", outcome="failed" if error is not None else "completed")
+                except ObserverError as failure:
+                    if error is not None:
+                        cause = failure.__cause__
+                        if cause is not None:
+                            error.add_note(f"{failure}: {type(cause).__name__}: {cause}")
+                        for note in getattr(failure, "__notes__", ()):
+                            error.add_note(note)
+                    raise
         finally:
             self._active = False
 
