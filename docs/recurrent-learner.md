@@ -36,8 +36,8 @@ independent evaluator ← online model in evaluation mode
 ```
 
 [RecurrentLearner](../src/atari_rl/learners/recurrent_learner.py) receives its
-components explicitly. The caller drives the loop. Future SB3 environment,
-logging and callback adapters can sit outside this loop. No parent algorithm
+components explicitly. The caller drives the loop. The optional SB3 adapters
+sit outside this loop. No parent algorithm
 chooses a target, loss, exploration rule or replay order.
 
 | Method | Contract |
@@ -84,6 +84,63 @@ head membership, sampling probabilities, and importance weights retain their
 later roadmap owners. The Assault runner keeps its existing SB3 replay and
 checkpoint path.
 
+## SB3 service adapters
+
+[Issue #30](https://github.com/dhar174/atari_advanced_rl_experiment/issues/30)
+defines the service boundary against SB3 and SB3-contrib 2.7.1.
+
+| Service | Boundary |
+|---|---|
+| Collection | [`SB3VecEnvAdapter`](../src/atari_rl/adapters/sb3_env.py) borrows an existing synchronous VecEnv with a Box observation space and zero-based Discrete actions. Its spec supplies lane count, observation shape and dtype, and action count. |
+| Run events | [`ObservedRun`](../src/atari_rl/learners/events.py) delegates to the native learner and gives each observer immutable counter and scalar snapshots. It leaves target, replay, schedule, and callback decisions with their current owners. |
+| Logging | [`SB3LogSink`](../src/atari_rl/adapters/sb3_logging.py) borrows a dedicated `Logger`. It records each event and dumps at `real_agent_decisions`. A separate replay occupancy gauge reports complete sequences. The caller chooses the output formats and closes the logger. |
+| Baselines | DQN and QR-DQN keep their own algorithms, models, and replay. The existing Assault runner and independent evaluator retain their own environment construction and policies. |
+
+Call `reset(seed=42)` to seed before resetting and get the observation batch
+and per-lane reset info. The adapter reads reset metadata from the underlying
+VecEnv because SB3's image wrappers delegate reset without populating their own
+lists. `step(actions)` takes a one-dimensional integer NumPy array with one
+action per lane. It preserves the observation order, dtype, and layout in both
+the step batch and the final observations. It copies the results so later
+steps cannot rewrite them.
+
+For finished lanes the main batch contains the autoreset observation. The
+separate final observation comes from `terminal_observation`. Its value is
+`None` when unavailable. `autoreset_infos` contains reset metadata for
+finished lanes and `None` for active lanes. End flags are decoded from
+`done` and `TimeLimit.truncated` under SB3's convention. A simultaneous
+Gymnasium termination and truncation arrives as a termination. Invalid action
+batches fail before stepping. Invalid returned data fails after the backend
+step with no implicit retry. R07 owns how the collector uses these fields for
+recurrent reset and replay.
+
+```python
+from atari_rl.adapters.sb3_logging import SB3LogSink
+from atari_rl.learners.events import ObservedRun
+
+with ObservedRun(learner, observers=(SB3LogSink(logger),)) as run:
+    run.collect(collection_budget)
+    if run.can_update():
+        run.update(run.sample_batch())
+    run.evaluate(evaluation_budget)
+    run.checkpoint(write_checkpoint)
+```
+
+Events are emitted after successful calls and at run start and end. The
+checkpoint writer is caller-supplied. The wrapper also accepts measured profile
+and gradient scalars through `report` after measurement. Counters absent from
+the learner or caller evidence are omitted. A failed observer raises
+`ObserverError` at the event boundary after any completed learner work. On
+failure, the run attempts to report its final counters and preserves the
+original exception if end reporting also fails. Native callbacks receive only
+the snapshot. SB3 `BaseCallback` stays with stock baselines because it requires
+a live SB3 algorithm.
+
+The adapter tests use actual SB3 VecEnv wrappers and a real logger, plus a
+bounded native update with an independently stepped evaluation environment.
+The stock baseline tests are short CPU comparisons. Reproduce these checks
+with `uv run --frozen pytest -q -ra tests/test_sb3_vec_env_adapter.py tests/test_sb3_service_integration.py`.
+
 ## Diagnostic choices and limitations
 
 The [fixture](../src/atari_rl/learners/diagnostic.py) builds two independent
@@ -112,7 +169,7 @@ in-memory reconstruction hook with a test serialization example. The
 Assault checkpoint loader, manifest and recovery CLI use their existing format.
 
 The [feature inventory](feature-inventory.md) retains ADV-01 through ADV-05.
-Issues #30 and #31 cover SB3 service adapters and the vision/memory split.
+Issue #31 covers the remaining vision and memory wrapper contracts.
 R07–R11 cover actor chronology, recurrent targets,
 n-step quantile learning, final optimizer and target policies, and exploration.
 See [Gate 1](../reports/04_EXPERIMENTS_AND_ACCEPTANCE.md) for the remaining

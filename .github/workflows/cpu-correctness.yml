@@ -27,6 +27,7 @@ jobs:
             targets: >-
               tests/test_recurrent_learner.py tests/test_recurrent_learner_state.py
               tests/test_native_replay.py
+              tests/test_sb3_vec_env_adapter.py tests/test_sb3_service_integration.py
               tests/test_advanced_model.py tests/test_advanced_value.py
               tests/test_advanced_model_integration.py
           - check: Full pinned CPU regression suite
