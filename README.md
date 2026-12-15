@@ -14,6 +14,10 @@ Start with the [roadmap](reports/00_REVIEW_AND_PRIORITIES.md), [architecture spe
 
 The [12-specialist repository review](reports/repository-review-02690c5/README.md) includes prioritized findings, a coverage ledger, and verified test and smoke-run evidence.
 
+The [native recurrent learner diagnostic](docs/recurrent-learner.md) exercises
+synthetic CPU collection, sampling, gradient updates and fresh-process state
+reconstruction independently of the Assault runner.
+
 ## Run the Assault reference
 
 On Linux x86-64, install [uv](https://docs.astral.sh/uv/) and use the checked-in Python version and dependency lock.

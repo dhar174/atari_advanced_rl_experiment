@@ -1,0 +1,56 @@
+name: CPU correctness
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  pytest:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: Recurrent learner contracts
+            targets: tests/test_recurrent_learner.py tests/test_recurrent_learner_state.py
+          - check: Full pinned CPU regression suite
+            targets: ""
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Install locked CPU environment
+        run: |
+          git rev-parse HEAD
+          python -m pip install uv==0.13.15
+          uv sync --locked
+      - name: Run tests and report skips
+        shell: bash
+        run: |
+          uv run --frozen pytest -ra ${{ matrix.targets }} | tee "$RUNNER_TEMP/pytest.log"
+      - name: Summarize test results
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/pytest.log" ]]; then
+            grep -E '^(SKIPPED |FAILED |ERROR |==+ .+ in [0-9.]+s)' "$RUNNER_TEMP/pytest.log" >> "$GITHUB_STEP_SUMMARY" || true
+          fi

@@ -1,0 +1,12 @@
+# CPU lifecycle diagnostic only. No Atari protocol or production target math.
+seed = 42
+cell = "lstm"
+input_size = 4
+hidden_size = 16
+actions = 3
+sequence_length = 5
+capacity = 32
+batch_size = 3
+learning_starts = 3
+update_interval = 1
+learning_rate = 0.001

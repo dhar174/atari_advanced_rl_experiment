@@ -1,0 +1,90 @@
+# Native recurrent learner
+
+[Issue #27](https://github.com/dhar174/atari_advanced_rl_experiment/issues/27)
+implements the lifecycle in [ADR-001](../reports/03_ARCHITECTURE_SPEC_AND_ADRS.md#adr-001--own-the-recurrent-learner-adapt-sb3-at-documented-boundaries).
+The CPU diagnostic exercises component ownership and state reconstruction.
+Its score measures the fraction of synthetic decisions selecting action zero.
+It provides no evidence of Atari performance or full P1 correctness.
+
+## Run the diagnostic
+
+From the repository root in the pinned Linux environment, run both commands
+with the same new temporary directory.
+
+```sh
+out=$(mktemp -d)
+uv run --frozen python tests/recurrent_smoke.py save configs/recurrent_smoke.toml "$out/state.pt"
+uv run --frozen python tests/recurrent_smoke.py restore configs/recurrent_smoke.toml "$out/state.pt"
+```
+
+Each interpreter blocks SB3 and SB3-contrib imports. The first snapshots after
+two Adam updates and writes that snapshot with the third step's batch, loss,
+evaluation score and full resulting state. The second rebuilds from the TOML,
+checks every restored field and compares that same third step exactly.
+The suite runs both cells. To select GRU manually, append `gru` to both commands
+and use a new output directory. The save command refuses to overwrite a file.
+
+## Ownership and data flow
+
+```text
+collector → complete sequences → replay → sampler → batch
+                                                    ├─ frozen target → injected targets
+                                                    └─ online model + targets → injected loss
+                                                                                ↓
+                                                      counters and schedule ← Adam
+independent evaluator ← online model in evaluation mode
+```
+
+[RecurrentLearner](../src/atari_rl/learners/recurrent_learner.py) receives its
+components explicitly. The caller drives the loop. Future SB3 environment,
+logging and callback adapters can sit outside this loop. No parent algorithm
+chooses a target, loss, exploration rule or replay order.
+
+| Method | Contract |
+|---|---|
+| `collect(n)` | Ask the collector for one sequence and decision count at a time. Count only successful insertions. Return total decisions. |
+| `can_update()` | Require a full batch and an eligible sequence count. Readiness has no side effects. |
+| `sample_batch()` | Validate the batch and disjoint boolean learning and burn-in masks. Count sampled transitions and masked positions independently. |
+| `update(batch)` | Detach targets and minimize the injected scalar loss. Require finite gradients for every trainable parameter under the diagnostic's dense policy. The default active policy permits unused branches but requires at least one online gradient. Advance schedule and counters after a successful optimizer step. |
+| `evaluate(n)` | Pass the inference model and budget to an independent evaluator. Restore prior model modes even on failure. |
+| `state_dict()` | Copy owned state at a completed lifecycle boundary. |
+| `RecurrentLearner.load_state_dict(state, build=build)` | Call a zero-argument factory that creates fresh components. Return a new learner only after validating and loading every required section. |
+
+An optional metrics callback receives the event name and scalar loss or score.
+Schedule units are complete sequences. An update is eligible after crossing
+learning start and each configured interval thereafter. An update consumes
+the latest crossed boundary. Skipping boundaries never banks extra updates.
+
+## Diagnostic choices and limitations
+
+The [fixture](../src/atari_rl/learners/diagnostic.py) builds two independent
+FP32 networks from the [smoke configuration](../configs/recurrent_smoke.toml).
+Each processes sinusoidal observations shaped `[batch, time, features]` through a
+projection, LSTM or GRU and action projection. Each sequence starts from zero
+memory. The collector chooses greedy actions. The bounded store evicts whole
+sequences and the seeded sampler draws without replacement. Every position
+is valid in the default batch.
+
+The frozen target's prediction plus one supplies a known regression target.
+The diagnostic minimizes mean squared error on the selected actions, giving
+an initial loss of one. There is no automatic target synchronization.
+
+State version 1 follows R05's separation of identity, effective settings,
+online and target weights, Adam moments, counters and optional sections.
+It captures complete diagnostic replay, sampler generator and schedule
+progress. The learner checks ordered Adam parameter names, restores the current
+learning rate, and validates AMSGrad maxima when enabled. The dense policy
+requires all slots at the completed step. The active policy permits partial
+slots and individual step counts. The collector derives its next input from
+the sequence counter. The FIFO checks occupancy and fixed-length decision counts.
+Scaler and fixed prior are inapplicable. Environment state, global RNG,
+external services and live computation graphs are excluded. This is an
+in-memory reconstruction hook with a test serialization example. The
+Assault checkpoint loader, manifest and recovery CLI use their existing format.
+
+The [feature inventory](feature-inventory.md) retains ADV-01 through ADV-05.
+Issues #28–#31 cover full model assembly, native sequence replay, SB3 adapters
+and the vision/memory split. R07–R11 cover actor chronology, recurrent targets,
+n-step quantile learning, final optimizer and target policies, and exploration.
+See [Gate 1](../reports/04_EXPERIMENTS_AND_ACCEPTANCE.md) for the remaining
+integration evidence.
