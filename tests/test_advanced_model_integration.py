@@ -13,6 +13,17 @@ from atari_rl.learners import RecurrentLearner
 from recurrent_smoke import assert_equal
 
 
+@pytest.fixture
+def match_restore_worker_threads():
+    # The subprocess worker uses one thread for exact floating-point comparisons.
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 @pytest.mark.parametrize("cell", ["LSTM", "GRU"])
 def test_fresh_process_image_continuation(tmp_path, cell):
     script = Path(__file__).with_name("advanced_smoke.py")
@@ -46,7 +57,7 @@ def test_raw_pixel_replay_update_and_restore():
     assert_equal(step(restored, 1), step(original, 1))
 
 
-def test_legacy_flat_image_continuation_then_versioned_restore(tmp_path):
+def test_legacy_flat_image_continuation_then_versioned_restore(tmp_path, match_restore_worker_threads):
     script = Path(__file__).with_name("advanced_smoke.py")
     config = small()
     source = build(config, image_replay=False)

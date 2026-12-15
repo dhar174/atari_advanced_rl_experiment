@@ -13,14 +13,11 @@ from .model_widths import (
 )
 from .preprocessing import ATARI_CHW, PixelEncoding, prepare_atari_pixels
 from .se_capacity import DEFAULT_SE_MODE
-from .vision import AtariCNN_Final
+from .vision import AtariVisualEncoder
 
 
 class SB3AtariCNN_Final(BaseFeaturesExtractor):
-    """
-    Wrapper for AtariCNN_Final to make it compatible with Stable Baselines 3.
-    Inherits from BaseFeaturesExtractor and utilizes AtariCNN_Final internally.
-    """
+    """Feedforward SB3 wrapper mapping prepared BCHW pixels to [B, features_dim]."""
 
     # Keep the original pickle path used by saved SB3 policies.
     __module__ = "atari_rl.vision"
@@ -50,27 +47,23 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         attention_mlp_dropout=None,
         coord_mlp_dropout=None,
     ):
-        d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
+        d_model, features_dim, num_heads, ff_dim, _ = validate_model_widths(
             d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
         )
+        if use_rnn:
+            raise ValueError(
+                "SB3AtariCNN_Final is feedforward. Use atari_rl.models.StatefulAtariExtractor "
+                "for recurrent features and caller-owned state."
+            )
 
         super().__init__(observation_space, features_dim)
 
-        # Extract the number of input channels from the observation space
-        n_input_channels = observation_space.shape[0]  # Assuming shape is (C, H, W)
-        # self.features_dim = 512  # This should match cnn's output features_dim
-        # self._observation_space = observation_space
-        # self._features_dim = features_dim
-        # Initialize the original AtariCNN_Final model
-        self.cnn = AtariCNN_Final(
-            n_input_channels=n_input_channels,
+        self.cnn = AtariVisualEncoder(
+            n_input_channels=observation_space.shape[0],
             d_model=d_model,
             num_heads=num_heads,
             ff_dim=ff_dim,
             p_dropout=p_dropout,
-            use_rnn=use_rnn,
-            rnn_type=rnn_type,
-            rnn_hidden_size=rnn_hidden_size,
             features_dim=features_dim,
             coord_mode=coord_mode,
             coord_num_freq=coord_num_freq,
@@ -106,11 +99,7 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
                 chw_shape=observation_space.shape,
             )
             n_flatten = self.cnn(sample.to(device=next(self.cnn.parameters()).device)).shape[1]
-        # Ensure that RNN is disabled for DQN, as it's not supported
-        # assert not use_rnn, "RNN is not supported for DQN. Set use_rnn=False."
         self.linear = nn.Sequential(nn.Linear(n_flatten, features_dim), nn.SiLU())
-
-        # Ensure features_dim matches the output of cnn
 
     @property
     def features_dim(self) -> int:
@@ -132,21 +121,9 @@ class SB3AtariCNN_Final(BaseFeaturesExtractor):
         pixels = prepare_atari_pixels(observations, encoding="unit_float32")
         return self.linear(self.cnn(pixels))
 
-    def extract_features(self, observations: torch.Tensor, hidden=None):
-        """
-        Extract features and propagate the RNN hidden state.
-        Direct callers provide already-normalized float32 pixels in [0, 1].
-        If no RNN is used, hidden can be ignored.
-        """
+    def extract_features(self, observations: torch.Tensor, hidden=None) -> torch.Tensor:
+        """Encode prepared BCHW or BTCHW pixels. The legacy hidden argument is ignored."""
         pixels = prepare_atari_pixels(
             observations, encoding="unit_float32", chw_shape=self._observation_space.shape,
         )
-        out = self.cnn(pixels, hidden)
-        if self.cnn.use_rnn:
-            # out is (features, hidden)
-            features, new_hidden = out
-            features = self.linear(features)
-            return features, new_hidden
-        else:
-            features = self.linear(out)
-            return features
+        return self.linear(self.cnn(pixels))

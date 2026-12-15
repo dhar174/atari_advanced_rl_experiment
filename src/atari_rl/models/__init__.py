@@ -5,12 +5,16 @@ from dataclasses import asdict
 from torch import Tensor, nn
 
 from ..preprocessing import prepare_atari_pixels
-from ..vision import AtariCNN_Final
+from ..vision import AtariVisualEncoder
 from .config import AdvancedModelConfig
 from .memory import MemoryCore, State
 from .value import QuantileEnsemble
+from .vision import StatefulAtariExtractor
 
-__all__ = ["AdvancedModelConfig", "AdvancedRecurrentModel", "build_advanced_model", "build_model_pair"]
+__all__ = [
+    "AdvancedModelConfig", "AdvancedRecurrentModel", "StatefulAtariExtractor",
+    "build_advanced_model", "build_model_pair",
+]
 
 
 class AdvancedRecurrentModel(nn.Module):
@@ -20,7 +24,7 @@ class AdvancedRecurrentModel(nn.Module):
         width = config.vision.features_dim
         # Keep C10's projection after the feedforward C9 stack.
         self.vision_encoder = nn.Sequential(
-            AtariCNN_Final(n_input_channels=config.chw[0], use_rnn=False, **asdict(config.vision)),
+            AtariVisualEncoder(n_input_channels=config.chw[0], **asdict(config.vision)),
             nn.Linear(width, width),
             nn.SiLU(),
         )
