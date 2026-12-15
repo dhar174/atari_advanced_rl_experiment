@@ -70,17 +70,19 @@ def test_readiness_schedule_and_sampling_do_not_fake_updates():
     assert learner.counters.sampled_transitions == 30
 
 
-@pytest.mark.parametrize("failure", ["alias", "wrong_optimizer", "missing_parameter"])
+@pytest.mark.parametrize("failure", ["alias", "wrong_optimizer", "missing_parameter", "module"])
 def test_invalid_ownership_rejected(failure):
     learner = build_diagnostic(CONFIG)
     if failure == "alias":
         learner.target.value.weight = learner.online.value.weight
+    if failure == "module":
+        learner.online.dropout = learner.target.dropout = torch.nn.Dropout()
     params = list(learner.online.parameters())
     if failure == "wrong_optimizer":
         params.extend(learner.target.parameters())
     if failure == "missing_parameter":
         params.pop()
-    with pytest.raises(ValueError, match="storage|optimizer"):
+    with pytest.raises(ValueError, match="storage|optimizer|module"):
         RecurrentLearner(
             **{k: v for k, v in vars(learner).items() if k not in ("counters", "optimizer")},
             optimizer=torch.optim.Adam(params),
@@ -89,6 +91,7 @@ def test_invalid_ownership_rejected(failure):
 
 @pytest.mark.parametrize("failure", [
     "mask", "shape", "empty", "action", "loss", "step", "targets", "disconnected", "gradient",
+    "overflow", "inactive", "partial",
 ])
 def test_invalid_update_does_not_advance_schedule_or_leave_wrong_modes(failure):
     learner = build_diagnostic(CONFIG)
@@ -115,6 +118,14 @@ def test_invalid_update_does_not_advance_schedule_or_leave_wrong_modes(failure):
         learner.loss = lambda *args: torch.tensor(1., requires_grad=True)
     elif failure == "gradient":
         learner.online.value.bias.register_hook(lambda grad: grad * float("nan"))
+    elif failure == "overflow":
+        learner.online.value.bias.register_hook(lambda grad: torch.full_like(grad, 3.3e35))
+    elif failure == "inactive":
+        learner.gradient_policy = "active"
+        learner.loss = lambda *args: torch.tensor(1., requires_grad=True)
+        before = learner.state_dict()
+    elif failure == "partial":
+        learner.loss = lambda model, *_: model.value.bias.sum()
     elif failure == "step":
         learner.optimizer.step = fail
     else:
@@ -125,6 +136,30 @@ def test_invalid_update_does_not_advance_schedule_or_leave_wrong_modes(failure):
     assert not learner.online.training and learner.online.memory.training
     assert not learner.target.training
     assert_equal(learner.state_dict(), before)
+
+
+@pytest.mark.parametrize("field", ["batch_size", "learning_starts", "update_interval"])
+@pytest.mark.parametrize("value", [True, 1.5])
+def test_invalid_constructor_counts(field, value):
+    learner = build_diagnostic(CONFIG)
+    inputs = {k: v for k, v in vars(learner).items() if k != "counters"}
+    if field == "batch_size":
+        inputs[field] = value
+    else:
+        setattr(inputs["schedule"], field, value)
+    with pytest.raises(ValueError, match=field):
+        RecurrentLearner(**inputs)
+
+
+def test_cached_target_graph_is_detached():
+    learner = build_diagnostic(CONFIG)
+    learner.collect(3)
+    batch = learner.sample_batch()
+    producer = torch.tensor(2.0, requires_grad=True)
+    cached = learner.target(batch.observations) * producer
+    learner.targets = lambda *_: cached
+    learner.update(batch)
+    assert producer.grad is None
 
 
 def test_injected_targets_loss_and_mask_accounting():

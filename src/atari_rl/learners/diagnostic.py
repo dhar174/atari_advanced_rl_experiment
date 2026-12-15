@@ -9,7 +9,7 @@ import tomllib
 import torch
 from torch import Tensor, nn
 
-from .recurrent_learner import RecurrentLearner, Replay, Schedule
+from .recurrent_learner import Counters, RecurrentLearner, Replay, Schedule
 
 
 @dataclass(frozen=True)
@@ -98,6 +98,12 @@ class SequenceStore:
     def __len__(self) -> int:
         return len(self.items)
 
+    def validate_history(self, counters: Counters) -> None:
+        if counters.real_agent_decisions != counters.collected_sequences * self.config.sequence_length:
+            raise ValueError("decision counters disagree with fixed-length sequences")
+        if len(self) != min(counters.collected_sequences, self.config.capacity):
+            raise ValueError("replay size disagrees with FIFO history")
+
     def state_dict(self) -> dict:
         return {"items": [vars(item) for item in self.items]}
 
@@ -170,5 +176,5 @@ def build_diagnostic(config: SmokeConfig) -> RecurrentLearner[Sequence, SmokeBat
         replay=SequenceStore(config), sampler=UniformSampler(config.seed),
         batch_size=config.batch_size, schedule=Schedule(config.learning_starts, config.update_interval),
         collector=partial(_collect, config=config), evaluator=partial(_evaluate, config=config),
-        targets=_targets, loss=_loss,
+        targets=_targets, loss=_loss, gradient_policy="dense",
     )

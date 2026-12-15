@@ -1,4 +1,5 @@
 """Two-process CPU lifecycle diagnostic and exact state comparison for #27."""
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -29,9 +30,11 @@ def assert_equal(actual, expected, path="state"):
         assert actual == expected, path
 
 
-def main(mode, config_path, artifact):
+def main(mode, config_path, artifact, cell=None):
     torch.set_num_threads(1)
     config = SmokeConfig.read(config_path)
+    if cell is not None:
+        config = replace(config, cell=cell)
 
     def build():
         return build_diagnostic(config)
@@ -43,19 +46,26 @@ def main(mode, config_path, artifact):
         learner.collect(config.update_interval)
         learner.update(learner.sample_batch())
         state = learner.state_dict()
-        with Path(artifact).open("xb") as stream:
-            torch.save(state, stream)
     elif mode == "restore":
-        state = torch.load(artifact, map_location="cpu", weights_only=True)
+        receipt = torch.load(artifact, map_location="cpu", weights_only=True)
+        state = receipt["state"]
         learner = RecurrentLearner.load_state_dict(state, build=build)
         assert_equal(learner.state_dict(), state)
     else:
         raise ValueError("expected save or restore")
     learner.collect(config.update_interval)
-    loss = learner.update(learner.sample_batch())
+    batch = learner.sample_batch()
+    loss = learner.update(batch)
+    score = learner.evaluate(2)
+    continuation = {"batch": vars(batch), "loss": loss, "score": score, "after": learner.state_dict()}
+    if mode == "save":
+        with Path(artifact).open("xb") as stream:
+            torch.save({"state": state, "continuation": continuation}, stream)
+    else:
+        assert_equal(continuation, receipt["continuation"], "continuation")
     print(json.dumps({
         "mode": mode, "saved": state["learner_counters"], "after": vars(learner.counters),
-        "next_loss": loss, "score": learner.evaluate(2),
+        "cell": config.cell, "next_loss": loss, "score": score,
         "online_tensors": len(state["online_network_state"]),
         "target_tensors": len(state["target_network_state"]),
         "adam_slots": len(state["optimizer_state"]["state"]),

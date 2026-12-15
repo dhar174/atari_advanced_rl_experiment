@@ -17,11 +17,12 @@ uv run --frozen python tests/recurrent_smoke.py save configs/recurrent_smoke.tom
 uv run --frozen python tests/recurrent_smoke.py restore configs/recurrent_smoke.toml "$out/state.pt"
 ```
 
-Each interpreter blocks SB3 and SB3-contrib imports. The first saves after
-two Adam updates, then takes a third step. The second rebuilds from the TOML,
-checks every restored field against the saved snapshot and takes the same
-third step. Compare the two JSON records excluding `mode`. The test suite
-automates this check. The save command refuses to overwrite an existing file.
+Each interpreter blocks SB3 and SB3-contrib imports. The first snapshots after
+two Adam updates and writes that snapshot with the third step's batch, loss,
+evaluation score and full resulting state. The second rebuilds from the TOML,
+checks every restored field and compares that same third step exactly.
+The suite runs both cells. To select GRU manually, append `gru` to both commands
+and use a new output directory. The save command refuses to overwrite a file.
 
 ## Ownership and data flow
 
@@ -44,15 +45,15 @@ chooses a target, loss, exploration rule or replay order.
 | `collect(n)` | Ask the collector for one sequence and decision count at a time. Count only successful insertions. Return total decisions. |
 | `can_update()` | Require a full batch and an eligible sequence count. Readiness has no side effects. |
 | `sample_batch()` | Validate the batch and disjoint boolean learning and burn-in masks. Count sampled transitions and masked positions independently. |
-| `update(batch)` | Compute targets without gradients and minimize the injected scalar loss. Require finite gradients for each trainable parameter in this dense fixture. Advance schedule and counters after a successful optimizer step. |
+| `update(batch)` | Detach targets and minimize the injected scalar loss. Require finite gradients for every trainable parameter under the diagnostic's dense policy. The default active policy permits unused branches but requires at least one online gradient. Advance schedule and counters after a successful optimizer step. |
 | `evaluate(n)` | Pass the inference model and budget to an independent evaluator. Restore prior model modes even on failure. |
 | `state_dict()` | Copy owned state at a completed lifecycle boundary. |
 | `RecurrentLearner.load_state_dict(state, build=build)` | Call a zero-argument factory that creates fresh components. Return a new learner only after validating and loading every required section. |
 
 An optional metrics callback receives the event name and scalar loss or score.
-Schedule units are complete sequences. Updates are eligible at learning start
-and every configured interval thereafter, at most once per boundary. Collecting
-past an eligible boundary does not bank extra updates.
+Schedule units are complete sequences. An update is eligible after crossing
+learning start and each configured interval thereafter. An update consumes
+the latest crossed boundary. Skipping boundaries never banks extra updates.
 
 ## Diagnostic choices and limitations
 
@@ -71,7 +72,11 @@ an initial loss of one. There is no automatic target synchronization.
 State version 1 follows R05's separation of identity, effective settings,
 online and target weights, Adam moments, counters and optional sections.
 It captures complete diagnostic replay, sampler generator and schedule
-progress. The collector derives its next input from the sequence counter.
+progress. The learner checks ordered Adam parameter names, restores the current
+learning rate, and validates AMSGrad maxima when enabled. The dense policy
+requires all slots at the completed step. The active policy permits partial
+slots and individual step counts. The collector derives its next input from
+the sequence counter. The FIFO checks occupancy and fixed-length decision counts.
 Scaler and fixed prior are inapplicable. Environment state, global RNG,
 external services and live computation graphs are excluded. This is an
 in-memory reconstruction hook with a test serialization example. The

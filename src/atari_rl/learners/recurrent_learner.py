@@ -2,7 +2,7 @@
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar
+from typing import Generic, Literal, Protocol, TypeVar
 
 import torch
 from torch import Tensor, nn
@@ -30,6 +30,7 @@ Sample = TypeVar("Sample", bound=Batch)
 
 
 class Replay(Stateful, Protocol[Item]):
+    def validate_history(self, counters: "Counters") -> None: ...
     def append(self, item: Item) -> None: ...
     def __len__(self) -> int: ...
     def __getitem__(self, index: int) -> Item: ...
@@ -58,9 +59,13 @@ class Schedule:
     update_interval: int
     last_update_at: int = 0
 
+    def boundary(self, collected: int) -> int:
+        if collected < self.learning_starts:
+            return 0
+        return collected - (collected - self.learning_starts) % self.update_interval
+
     def due(self, collected: int) -> bool:
-        return (collected >= self.learning_starts and collected > self.last_update_at
-                and (collected - self.learning_starts) % self.update_interval == 0)
+        return self.boundary(collected) > self.last_update_at
 
 
 @contextmanager
@@ -79,6 +84,8 @@ def _check_ownership(online: nn.Module, target: nn.Module, optimizer: torch.opti
         return {t.untyped_storage().data_ptr() for t in (*model.parameters(), *model.buffers())
                 if t.numel()}
 
+    if {id(m) for m in online.modules()} & {id(m) for m in target.modules()}:
+        raise ValueError("online and target cannot share module objects")
     if storage(online) & storage(target):
         raise ValueError("online and target storage must be independent")
     expected = {id(p) for p in online.parameters() if p.requires_grad}
@@ -101,10 +108,16 @@ class RecurrentLearner(Generic[Item, Sample]):
         evaluator: Callable[[nn.Module, int], float], targets: Callable[[nn.Module, Sample], Tensor],
         loss: Callable[[nn.Module, Sample, Tensor], Tensor],
         metrics: Callable[[str, dict[str, float]], None] | None = None,
+        gradient_policy: Literal["dense", "active"] = "active",
     ):
         _check_ownership(online, target, optimizer)
-        if min(batch_size, schedule.learning_starts, schedule.update_interval) < 1:
-            raise ValueError("batch size and schedule counts must be positive")
+        for name, value in (("batch_size", batch_size), ("learning_starts", schedule.learning_starts),
+                            ("update_interval", schedule.update_interval)):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if gradient_policy not in ("dense", "active"):
+            raise ValueError("expected dense or active gradient policy")
+        self.gradient_policy = gradient_policy
         self.model_spec, self.config = dict(model_spec), dict(config)
         self.online, self.target = online, target.requires_grad_(False).eval()
         self.optimizer, self.replay, self.sampler = optimizer, replay, sampler
@@ -159,20 +172,33 @@ class RecurrentLearner(Generic[Item, Sample]):
         self._validate(batch)
         with _mode(self.online, True), _mode(self.target, False):
             with torch.no_grad():
-                targets = self.targets(self.target, batch)
+                targets = self.targets(self.target, batch).detach()
             self.optimizer.zero_grad(set_to_none=True)
             loss = self.loss(self.online, batch, targets)
             if loss.ndim or not torch.isfinite(loss):
                 raise ValueError("expected a finite scalar loss")
             loss.backward()
+            active = False
             for name, parameter in self.online.named_parameters():
-                if parameter.requires_grad and parameter.grad is None:
+                if not parameter.requires_grad:
+                    continue
+                if parameter.grad is None and self.gradient_policy == "dense":
                     raise ValueError(f"missing online gradient for {name}")
-                if parameter.grad is not None and not torch.isfinite(parameter.grad).all():
+                if parameter.grad is None:
+                    continue
+                active = True
+                if not torch.isfinite(parameter.grad).all():
                     raise ValueError(f"nonfinite online gradient for {name}")
+                # A finite FP32 gradient can overflow when Adam squares it.
+                if isinstance(self.optimizer, torch.optim.Adam) and (
+                    parameter.grad.abs().amax() > torch.finfo(parameter.dtype).max ** 0.5
+                ):
+                    raise ValueError(f"unsafe Adam gradient magnitude for {name}")
+            if not active:
+                raise ValueError("loss produced no online gradient")
             self.optimizer.step()
             self.counters.optimizer_updates += 1
-            self.schedule.last_update_at = self.counters.collected_sequences
+            self.schedule.last_update_at = self.schedule.boundary(self.counters.collected_sequences)
         value = loss.detach().item()
         if self.metrics is not None:
             self.metrics("update", {"loss": value})
