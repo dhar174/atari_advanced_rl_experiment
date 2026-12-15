@@ -57,11 +57,21 @@ class ObservedRun(Generic[Item, Sample]):
     def _publish(self, kind: EventKind, scalars: Mapping[str, Scalar] | None = None, *,
                  outcome: Literal["completed", "failed"] | None = None) -> None:
         event = RunEvent(kind, vars(self._learner.counters), len(self._learner.replay), scalars or {}, outcome)
+        first_failure = None
         for index, observer in enumerate(self._observers):
             try:
                 observer(event)
             except Exception as error:
-                raise ObserverError(f"observer {index} failed during {kind}") from error
+                failure = ObserverError(f"observer {index} failed during {kind}")
+                if kind != "run_end":
+                    raise failure from error
+                if first_failure is None:
+                    first_failure = (failure, error)
+                else:
+                    first_failure[0].add_note(f"{failure}: {type(error).__name__}: {error}")
+        if first_failure is not None:
+            failure, cause = first_failure
+            raise failure from cause
 
     def __enter__(self) -> Self:
         if self._active:

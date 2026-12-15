@@ -134,7 +134,7 @@ checkpoint writer is caller-supplied. The wrapper also accepts measured profile
 and gradient scalars through `report` after measurement. Counters absent from
 the learner or caller evidence are omitted. A failed observer raises
 `ObserverError` at the event boundary after any completed learner work. On
-failure, the run attempts to report its final counters and preserves the
+failure, the run attempts to notify every terminal observer and preserves the
 original exception if end reporting also fails. Native callbacks receive only
 the snapshot. SB3 `BaseCallback` stays with stock baselines because it requires
 a live SB3 algorithm.

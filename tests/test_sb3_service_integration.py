@@ -204,7 +204,7 @@ def test_partial_collection_preserves_workload_error_and_terminal_counters():
 
     learner.collector = fail_second
     with pytest.raises(OSError) as caught:
-        with ObservedRun(learner, (events.append, broken_end)) as run:
+        with ObservedRun(learner, (broken_end, events.append)) as run:
             run.collect(2)
     assert caught.value is primary
     assert any("publish run_end" in note for note in primary.__notes__)
@@ -285,15 +285,24 @@ def test_disabled_logging_drops_pending_samples():
 
 
 def test_run_end_observer_failure_does_not_disappear():
+    events = []
+    failures = [OSError("first end write failed"), ValueError("second end write failed")]
+
     def fail_end(event):
         if event.kind == "run_end":
-            raise OSError("end write failed")
+            raise failures[0]
 
-    run = ObservedRun(build_diagnostic(SMOKE), (fail_end,))
+    def fail_second_end(event):
+        if event.kind == "run_end":
+            raise failures[1]
+
+    run = ObservedRun(build_diagnostic(SMOKE), (fail_end, fail_second_end, events.append))
     with pytest.raises(ObserverError, match="run_end") as caught:
         with run:
             pass
-    assert isinstance(caught.value.__cause__, OSError)
+    assert caught.value.__cause__ is failures[0]
+    assert any("second end write failed" in note for note in caught.value.__notes__)
+    assert [event.kind for event in events] == ["run_start", "run_end"]
     with pytest.raises(RuntimeError, match="active run"):
         run.collect()
 
