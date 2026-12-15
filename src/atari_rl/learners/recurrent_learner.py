@@ -2,6 +2,7 @@
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+import math
 from typing import Generic, Literal, Protocol, TypeVar
 
 import torch
@@ -92,6 +93,36 @@ def _check_ownership(online: nn.Module, target: nn.Module, optimizer: torch.opti
     actual = [id(p) for group in optimizer.param_groups for p in group["params"]]
     if not expected or len(actual) != len(expected) or set(actual) != expected:
         raise ValueError("optimizer must own each trainable online parameter exactly once")
+
+
+def validate_adam_settings(group: dict, parameters: list[Tensor]) -> None:
+    """Check scalars in the arithmetic range used by each parameter group."""
+    lr, eps, decay = group["lr"], group["eps"], group["weight_decay"]
+    if any(type(v) not in (int, float) or v < 0 or not math.isfinite(v)
+           for v in (lr, eps, decay)):
+        raise ValueError("invalid Adam learning rate, epsilon or weight decay")
+    for dtype in {p.dtype for p in parameters}:
+        limits = torch.finfo(dtype)
+        # Adam divides lr by the first-moment bias correction before addcdiv.
+        if lr > limits.max * (1 - group["betas"][0]) or decay > limits.max:
+            raise ValueError(f"Adam rate or weight decay exceeds {dtype} range")
+        if not limits.tiny <= eps <= limits.max:
+            raise ValueError(f"Adam epsilon must be positive and normal in {dtype}")
+
+
+@torch.no_grad()
+def _check_adam_step(optimizer: torch.optim.Adam) -> None:
+    for group in optimizer.param_groups:
+        validate_adam_settings(group, group["params"])
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            # Coupled decay is added after maximize flips the gradient sign.
+            effective = -p.grad if group["maximize"] else p.grad
+            if group["weight_decay"]:
+                effective = effective.add(p, alpha=group["weight_decay"])
+            if not torch.isfinite(effective.square()).all():
+                raise ValueError("unsafe Adam effective gradient magnitude")
 
 
 class RecurrentLearner(Generic[Item, Sample]):
@@ -189,13 +220,10 @@ class RecurrentLearner(Generic[Item, Sample]):
                 active = True
                 if not torch.isfinite(parameter.grad).all():
                     raise ValueError(f"nonfinite online gradient for {name}")
-                # A finite FP32 gradient can overflow when Adam squares it.
-                if isinstance(self.optimizer, torch.optim.Adam) and (
-                    parameter.grad.abs().amax() > torch.finfo(parameter.dtype).max ** 0.5
-                ):
-                    raise ValueError(f"unsafe Adam gradient magnitude for {name}")
             if not active:
                 raise ValueError("loss produced no online gradient")
+            if isinstance(self.optimizer, torch.optim.Adam):
+                _check_adam_step(self.optimizer)
             self.optimizer.step()
             self.counters.optimizer_updates += 1
             self.schedule.last_update_at = self.schedule.boundary(self.counters.collected_sequences)

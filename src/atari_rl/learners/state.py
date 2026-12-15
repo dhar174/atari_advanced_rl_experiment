@@ -1,11 +1,10 @@
 """In-memory R05 state hooks. No SB3 checkpoint format or filesystem publication."""
 from copy import deepcopy
 from dataclasses import asdict
-import math
 
 import torch
 
-from .recurrent_learner import Counters, RecurrentLearner
+from .recurrent_learner import Counters, RecurrentLearner, validate_adam_settings
 
 
 _VERSION = 1
@@ -46,6 +45,8 @@ def snapshot(learner: RecurrentLearner) -> dict:
     """Copy all tensors including optimizer moments and replay to break live aliases."""
     if type(learner.optimizer) is not torch.optim.Adam:
         raise ValueError("recurrent state version 1 requires Adam")
+    for group in learner.optimizer.param_groups:
+        validate_adam_settings(group, group["params"])
     return deepcopy({
         "state_version": _VERSION,
         "model_spec": learner.model_spec,
@@ -92,10 +93,9 @@ def _adam(learner, state, updates):
     slots = state["state"]
     valid_keys = set()
     for saved, template, live in zip(groups, expected, optimizer.param_groups, strict=True):
-        lr = saved["lr"]
-        if (type(lr) not in (int, float) or not math.isfinite(lr) or lr < 0
-                or not _same_metadata(saved, {**template, "lr": lr})):
+        if not _same_metadata(saved, {**template, "lr": saved["lr"]}):
             raise ValueError("incompatible Adam parameter groups")
+        validate_adam_settings(saved, live["params"])
         for key, param in zip(saved["params"], live["params"], strict=True):
             if not updates or (learner.gradient_policy == "active" and key not in slots):
                 continue

@@ -151,6 +151,25 @@ def test_invalid_constructor_counts(field, value):
         RecurrentLearner(**inputs)
 
 
+@pytest.mark.parametrize("setting,value", [
+    ("lr", 1e300), ("eps", 0.), ("eps", 1e-100), ("weight_decay", 1e25),
+])
+def test_unsafe_adam_step_fails_before_mutation(setting, value):
+    learner = build_diagnostic(CONFIG)
+    learner.collect(3)
+    learner.update(learner.sample_batch())
+    learner.collect()
+    batch = learner.sample_batch()
+    before = learner.state_dict()
+    group = learner.optimizer.param_groups[0]
+    original = group[setting]
+    group[setting] = value
+    with pytest.raises(ValueError, match="Adam"):
+        learner.update(batch)
+    group[setting] = original
+    assert_equal(learner.state_dict(), before)
+
+
 def test_cached_target_graph_is_detached():
     learner = build_diagnostic(CONFIG)
     learner.collect(3)

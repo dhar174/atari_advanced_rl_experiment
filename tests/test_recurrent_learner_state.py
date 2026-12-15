@@ -67,6 +67,7 @@ def test_empty_then_initialized_round_trip_and_independent_snapshots():
     (lambda s: s["optimizer_state"]["state"][0].update(exp_avg_sq=torch.zeros(1)), "exp_avg_sq"),
     (lambda s: s["optimizer_state"]["param_groups"][0].update(lr=-1.0), "Adam"),
     (lambda s: s["optimizer_state"]["param_groups"][0].update(lr=float("nan")), "Adam"),
+    (lambda s: s["optimizer_state"]["param_groups"][0].update(lr=1e300), "Adam rate"),
     (lambda s: s["learner_counters"].update(collected_sequences=4), "counters"),
     (lambda s: s["learner_counters"].update(optimizer_updates=-1), "counters"),
     (lambda s: s["learner_counters"].update(burn_in_positions=1), "counters"),
