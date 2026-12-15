@@ -5,7 +5,34 @@ from numbers import Integral
 
 from gymnasium import spaces
 import numpy as np
-from stable_baselines3.common.vec_env import VecEnv, VecFrameStack, VecMonitor, VecNormalize, VecTransposeImage
+from stable_baselines3.common.vec_env import (
+    VecCheckNan, VecEnv, VecExtractDictObs, VecFrameStack, VecMonitor, VecNormalize,
+    VecTransposeImage, VecVideoRecorder,
+)
+
+
+_DELEGATE_RESET_INFO = (VecCheckNan, VecExtractDictObs, VecFrameStack, VecMonitor,
+                        VecNormalize, VecTransposeImage, VecVideoRecorder)
+_PRESERVE_OUTPUT = (VecCheckNan, VecMonitor, VecVideoRecorder)
+
+
+def _output_source(env: VecEnv) -> VecEnv:
+    while type(env) in _PRESERVE_OUTPUT:
+        env = env.venv
+    return env
+
+
+def _observation_dtype(env: VecEnv) -> np.dtype:
+    source = _output_source(env)
+    key = None
+    if type(source) is VecExtractDictObs:
+        key = source.key
+        source = _output_source(source.venv)
+    # Enabled VecNormalize returns float32 even when the Box is float64.
+    if (type(source) is VecNormalize and source.norm_obs
+            and (key is None or key in (source.norm_obs_keys or ()))):
+        return np.dtype("float32")
+    return env.observation_space.dtype
 
 
 @dataclass(frozen=True)
@@ -51,17 +78,11 @@ class SB3VecEnvAdapter:
         self._env = env
         # These pinned wrappers delegate reset without populating reset_infos.
         provider = env
-        while type(provider) in (VecFrameStack, VecMonitor, VecNormalize, VecTransposeImage):
+        while type(provider) in _DELEGATE_RESET_INFO:
             provider = provider.venv
         self._reset_info_source = provider
-        output = env
-        while type(output) is VecMonitor:
-            output = output.venv
-        # VecNormalize emits float32 when enabled even for some Box spaces
-        # whose advertised dtype is still float64.
-        dtype = np.dtype("float32") if type(output) is VecNormalize and output.norm_obs else env.observation_space.dtype
         self.spec = VecEnvSpec(env.num_envs, env.observation_space.shape,
-                               dtype, int(actions.n))
+                               _observation_dtype(env), int(actions.n))
 
     def _observation(self, value: object, *, batched: bool) -> np.ndarray:
         shape = self.spec.observation_shape

@@ -5,7 +5,8 @@ import gymnasium as gym
 import numpy as np
 import pytest
 from stable_baselines3.common.vec_env import (
-    DummyVecEnv, VecEnvWrapper, VecFrameStack, VecMonitor, VecNormalize, VecTransposeImage,
+    DummyVecEnv, VecCheckNan, VecEnvWrapper, VecExtractDictObs, VecFrameStack, VecMonitor,
+    VecNormalize, VecTransposeImage,
 )
 
 from atari_rl.adapters.sb3_env import SB3VecEnvAdapter
@@ -130,7 +131,7 @@ def test_vecnormalize_reports_effective_non_image_dtype(monitor, normalize):
     env = VecNormalize(DummyVecEnv([lambda: FloatEnv(terminated=True)]),
                        norm_obs=normalize, norm_reward=False)
     if monitor:
-        env = VecMonitor(env)
+        env = VecCheckNan(VecMonitor(env))
     try:
         bridge = SB3VecEnvAdapter(env)
         reset = bridge.reset(seed=42)
@@ -157,6 +158,27 @@ def test_invalid_actions_do_not_step_backend(lanes, actions):
     with pytest.raises(ValueError, match="action"):
         bridge.step(actions)
     assert all(instance.actions == [] for instance in instances)
+
+
+def test_dict_extraction_preserves_reset_info_and_normalized_dtype():
+    class DictEnv(SentinelEnv):
+        observation_space = gym.spaces.Dict({"signal": gym.spaces.Box(0, 255, (4,), dtype=np.float64)})
+
+        def _observation(self, value):
+            return {"signal": np.full((4,), value, dtype=np.float64)}
+
+    env = VecExtractDictObs(VecNormalize(DummyVecEnv([lambda: DictEnv(terminated=True)]),
+                                        norm_reward=False), "signal")
+    try:
+        bridge = SB3VecEnvAdapter(env)
+        reset = bridge.reset(seed=23)
+        assert reset.infos == ({"reset_count": 1, "seed": 23},)
+        assert bridge.spec.observation_dtype == reset.observations.dtype == np.float32
+        step = bridge.step(np.array([0]))
+        assert step.autoreset_infos == ({"reset_count": 2, "seed": None},)
+        assert step.terminal_observations[0].dtype == np.float32
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize("bad_seed", [True, -1, 3.5])

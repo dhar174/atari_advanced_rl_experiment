@@ -97,11 +97,11 @@ defines the service boundary against SB3 and SB3-contrib 2.7.1.
 | Baselines | DQN and QR-DQN keep their own algorithms, models, and replay. The existing Assault runner and independent evaluator retain their own environment construction and policies. |
 
 Call `reset(seed=42)` to seed before resetting and get the observation batch
-and per-lane reset info. The adapter follows the pinned frame-stack, transpose,
-monitor and normalize wrappers to the reset metadata provider. These wrappers
-delegate reset without populating their own lists. A normalized `VecNormalize`
-reports its effective float32 output dtype, which may differ from the declared
-Box dtype. `step(actions)` takes a one-dimensional integer NumPy array with one
+and per-lane reset info. The adapter follows pinned SB3 stock wrappers that
+delegate reset without populating their own lists. It treats other wrappers as
+owners of their public reset metadata. When `VecNormalize` supplies the
+observation output, the adapter reports its effective float32 dtype for
+normalized fields. `step(actions)` takes a one-dimensional integer NumPy array with one
 action per lane. It preserves the observation order, dtype, and layout in both
 the step batch and the final observations. It copies the results so later
 steps cannot rewrite them.
