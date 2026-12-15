@@ -838,14 +838,16 @@ class AtariCNN_Final(nn.Module):
     def forward(self, x, hidden=None):
         """Encode frame stacks, optionally returning caller-owned recurrent state.
 
-        Feedforward input is (B, C, H, W) and returns (B, features_dim).
+        Feedforward input is (B, C, H, W) or (B, T, C, H, W).
+        The output preserves the leading batch and optional time dimensions.
         Recurrent input is (B, T, C, H, W), with 4D treated as T=1.
         Recurrent output is (final_features, final_state). State is an (h, c)
         tuple for LSTM or a single h tensor for GRU, with each tensor shaped
         (layers, B, hidden_size). None starts from the fixed or learned
         templates. Supplied state is detached and no state is cached.
         """
-        if self.use_rnn:
+        batch_time = None
+        if self.use_rnn or x.ndim == 5:
             if x.ndim == 4:
                 x = x.unsqueeze(1)
             elif x.ndim != 5:
@@ -854,7 +856,8 @@ class AtariCNN_Final(nn.Module):
                 )
             B, T, C, H, W = x.shape
             if B == 0 or T == 0:
-                raise ValueError(f"Recurrent input needs nonempty batch and time axes, got B={B}, T={T}")
+                raise ValueError(f"Sequence input needs nonempty batch and time axes, got B={B}, T={T}")
+            batch_time = (B, T)
             x = x.reshape(B * T, C, H, W)
 
         # --- CNN Feature Extraction ---
@@ -887,7 +890,7 @@ class AtariCNN_Final(nn.Module):
         fused = self.attention_block(
             small_feat, medium_feat, large_feat,
             grids=(tuple(small.shape[-2:]), tuple(medium.shape[-2:]), tuple(large.shape[-2:])),
-            batch_time=(B, T) if self.use_rnn else None,
+            batch_time=batch_time,
         )  # (B*T, d_model)
 
 
@@ -895,7 +898,8 @@ class AtariCNN_Final(nn.Module):
             sequence = fused.reshape(B, T, -1)
             out, final_state = self.rnn(sequence, self._resolve_recurrent_state(hidden, sequence))
             return self.final_fc(out[:, -1, :]), final_state
-        return self.final_fc(fused)
+        features = self.final_fc(fused)
+        return features.unflatten(0, batch_time) if batch_time is not None else features
 
 
 def __getattr__(name: str):

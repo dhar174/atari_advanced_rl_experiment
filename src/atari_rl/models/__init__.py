@@ -41,7 +41,7 @@ class AdvancedRecurrentModel(nn.Module):
             raise ValueError("expected batched BCHW or BTCHW pixels")
         if pixels.ndim == 4:
             pixels = pixels.unsqueeze(1)
-        features = self.vision_encoder(pixels.flatten(0, 1)).unflatten(0, pixels.shape[:2])
+        features = self.vision_encoder(pixels)
         outputs, next_state = self.memory_core(features, state)
         return self.value_head(outputs, head_idx=head_idx, noisy=noisy), next_state
 

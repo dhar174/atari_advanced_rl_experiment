@@ -10,8 +10,9 @@ from atari_rl.models.value import NoisyLinear, QuantileEnsemble
 
 @pytest.mark.parametrize("dueling", [True, False])
 @pytest.mark.parametrize("heads", [1, 2])
-def test_quantile_arithmetic_and_head_selection(dueling, heads):
-    config = replace(small(dueling=dueling).value, ensemble_size=heads, hidden_dims=(9, 8))
+@pytest.mark.parametrize("hidden_dims", [(9, 8), ()])
+def test_quantile_arithmetic_and_head_selection(dueling, heads, hidden_dims):
+    config = replace(small(dueling=dueling).value, ensemble_size=heads, hidden_dims=hidden_dims)
     module = QuantileEnsemble(11, config).eval()
     x = torch.randn(3, 5, 11)
     actual = module(x)
@@ -59,3 +60,15 @@ def test_factorized_noise_is_persistent_and_mean_inference_is_independent():
     assert torch.equal(mean, module.eval()(x))
     module.load_state_dict(saved)
     assert torch.equal(sampled, module(x, noisy=True))
+
+
+@torch.no_grad()
+def test_dueling_centers_before_adding_large_finite_value():
+    config = replace(small().value, hidden_dims=())
+    module = QuantileEnsemble(11, config).half().eval()
+    for head in module.heads:
+        for stream in head.values():
+            stream.weight_mu.zero_()
+            stream.bias_mu.fill_(40_000)
+    q = module(torch.zeros(1, 1, 11, dtype=torch.float16))
+    torch.testing.assert_close(q, torch.full_like(q, 40_000), rtol=0, atol=0)

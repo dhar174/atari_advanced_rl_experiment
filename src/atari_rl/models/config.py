@@ -1,8 +1,9 @@
 """Versioned construction settings for the native recurrent quantile model."""
 from dataclasses import asdict, dataclass
-import math
 from pathlib import Path
 import tomllib
+
+import torch
 
 from ..coordinates import resolve_model_coordinates
 from ..dropout import resolve_model_dropout
@@ -74,8 +75,8 @@ class ValueConfig:
         positive_int(self.actions, "actions")
         positive_int(self.quantiles, "quantiles")
         positive_int(self.ensemble_size, "ensemble_size")
-        if not isinstance(self.hidden_dims, (list, tuple)) or not self.hidden_dims:
-            raise ValueError("hidden_dims must contain at least one positive width")
+        if not isinstance(self.hidden_dims, (list, tuple)):
+            raise ValueError("hidden_dims must be a list or tuple of positive widths")
         for width in self.hidden_dims:
             positive_int(width, "hidden_dims")
         object.__setattr__(self, "hidden_dims", tuple(self.hidden_dims))
@@ -83,9 +84,9 @@ class ValueConfig:
             raise ValueError("dueling must be boolean")
         if self.noise != "factorized":
             raise ValueError("expected factorized noise")
-        if (type(self.sigma_init) not in (float, int) or not math.isfinite(self.sigma_init)
-                or self.sigma_init < 0):
-            raise ValueError("sigma_init must be finite and nonnegative")
+        if (type(self.sigma_init) not in (float, int)
+                or not 0 <= self.sigma_init <= torch.finfo(torch.float32).max):
+            raise ValueError("sigma_init must be nonnegative and within the finite FP32 range")
 
 
 @dataclass(frozen=True)

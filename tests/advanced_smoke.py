@@ -96,6 +96,13 @@ def step(learner, count):
         evidence[name] = dict(parameters=sum(p.numel() for p in component.parameters()),
                               buffers=sum(b.numel() for b in component.buffers()),
                               tensors=len(params), nonzero_gradients=gradients, changed=changed)
+    for index, head in enumerate(learner.online.value_head.heads):
+        prefix = f"value_head.heads.{index}"
+        assert any(
+            p.grad.abs().sum() > 0
+            and not torch.equal(p, before["online_network_state"][f"{prefix}.{name}"])
+            for name, p in head.named_parameters()
+        ), f"no parameter update for ensemble member {index}"
     return dict(batch=vars(batch), loss=loss, score=learner.evaluate(), after=learner.state_dict(),
                 evidence=evidence)
 

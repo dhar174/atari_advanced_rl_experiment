@@ -37,8 +37,19 @@ class MemoryCore(nn.Module):
         """Return all [B,T,H] outputs and final state. Callers choose detach boundaries."""
         if features.ndim != 3 or 0 in features.shape or features.size(-1) != self.rnn.input_size:
             raise ValueError(f"expected nonempty features [B,T,{self.rnn.input_size}]")
+        device_type = features.device.type
+        autocast = (
+            features.dtype in (torch.float16, torch.bfloat16)
+            and torch.is_autocast_enabled(device_type)
+            and features.dtype == torch.get_autocast_dtype(device_type)
+        )
         if state is None:
             state = self.initial_state(features.size(0))
+            if autocast:
+                if isinstance(state, tuple):
+                    state = tuple(t.to(features.dtype) for t in state)
+                else:
+                    state = state.to(features.dtype)
         lstm = isinstance(self.rnn, nn.LSTM)
         if lstm and (not isinstance(state, tuple) or len(state) != 2):
             raise ValueError("LSTM state must be (h, c)")
@@ -46,6 +57,9 @@ class MemoryCore(nn.Module):
         for tensor in (state if lstm else (state,)):
             if not isinstance(tensor, Tensor) or tensor.shape != shape:
                 raise ValueError(f"expected state tensor with shape {shape}")
-            if tensor.device != features.device or tensor.dtype != features.dtype:
+            dtype_ok = tensor.dtype == features.dtype or (
+                autocast and tensor.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            )
+            if tensor.device != features.device or not dtype_ok:
                 raise ValueError(f"expected state on {features.device} with dtype {features.dtype}")
         return self.rnn(features, state)

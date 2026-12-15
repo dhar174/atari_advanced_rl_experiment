@@ -85,7 +85,7 @@ class QuantileEnsemble(nn.Module):
                 return head["direct"](x, noisy=noisy).unflatten(-1, shape)
             v = head["value"](x, noisy=noisy).unsqueeze(-2)
             a = head["advantage"](x, noisy=noisy).unflatten(-1, shape)
-            return v + a - a.mean(dim=-2, keepdim=True)
+            return v + (a - a.mean(dim=-2, keepdim=True))
 
         if head_idx is not None:
             return predict(self.heads[head_idx])

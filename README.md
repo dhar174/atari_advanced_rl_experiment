@@ -46,14 +46,18 @@ declared unit float32 pixels. Only the feedforward CNN and projection flatten
 batch and time. The memory core returns every timestep. BCHW input keeps a
 time axis of length one. All-head output is [B,T,K,A,N] and a selected head
 returns [B,T,A,N]. The ensemble size is independent of visual attention heads.
+Set `value.hidden_dims = []` to connect recurrent features directly to the
+ensemble heads. Attention capture can select the original batch and timestep.
 
 Omit state to expand fixed or learned templates, or pass `initial_state(B)`
 or a previous return value. Each tensor is [layers,B,hidden] in the feature
-dtype and device. LSTM uses (h,c) and GRU uses h. Callers own the state
+dtype and device. Under autocast the recurrent backend also accepts caller
+state in its supported floating-point types. LSTM uses (h,c) and GRU uses h. Callers own the state
 and decide where to detach it. The model caches no actor history.
 
-Training uses stored factorized noise. Call `reset_noise()` between updates
-to resample. Evaluation uses mean weights. The per-call `noisy` override
+Training uses stored factorized noise. Call `reset_noise()` before the next
+forward, once backward has finished for every forward using the old noise.
+Evaluation uses mean weights. The per-call `noisy` override
 controls just the noisy layers, so use `eval()` to disable visual dropout.
 The model pair starts with equal tensors and independent storage. The native
 learner controls target mode and gradients. Its state hooks accept

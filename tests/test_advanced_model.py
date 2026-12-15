@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from advanced_smoke import FULL, small
+from atari_rl.attention_diagnostics import capture_attention
 from atari_rl.models import AdvancedModelConfig, build_advanced_model, build_model_pair
 from atari_rl.models.memory import MemoryCore
 from atari_rl.vision import AtariCNN_Final
@@ -75,6 +76,24 @@ def assert_registered(model):
             assert f"value_head.heads.{i}.{part}.weight_mu" in names
 
 
+@pytest.mark.parametrize("cell", ["LSTM", "GRU"])
+@pytest.mark.parametrize("learned", [False, True])
+def test_autocast_accepts_default_and_explicit_state(cell, learned):
+    model = build_advanced_model(small(cell, learned)).eval()
+    x = torch.rand(1, 2, 4, 84, 84)
+    initial = model.initial_state(1)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        q, carry = model(x)
+        explicit, _ = model(x, initial)
+        continued, _ = model(x[:, 0], carry)
+    assert q.shape == explicit.shape == (1, 2, 2, 4, 7)
+    assert continued.shape == (1, 1, 2, 4, 7)
+    assert all(torch.isfinite(output).all() for output in (q, explicit, continued))
+    if learned:
+        q.float().sum().backward()
+        assert all(template.grad.abs().sum() > 0 for template in model.memory_core.parameters(recurse=False))
+
+
 @pytest.mark.parametrize("dueling", [False, True])
 def test_online_target_ownership_and_missing_registration_control(dueling):
     online, target = build_model_pair(small(dueling=dueling))
@@ -110,13 +129,27 @@ def test_pixel_boundary_is_shared_and_scales_once():
     torch.testing.assert_close(a, b, rtol=0, atol=0)
     assert len(seen) == 2
     for x in seen:
-        assert torch.equal(x, expected.flatten(0, 1))
-        assert not torch.equal(x, expected.flatten(0, 1) / 255)
+        assert torch.equal(x, expected)
+        assert not torch.equal(x, expected / 255)
     for invalid in (expected, pattern, pixels[:, :0], pixels[..., :-1]):
         with pytest.raises(ValueError):
             raw(invalid)
     with pytest.raises(ValueError):
         unit(pixels)
+
+
+@torch.no_grad()
+def test_attention_capture_keeps_batch_and_timestep():
+    model = build_advanced_model(small()).eval()
+    branch = {"medium": model.vision_encoder[0].attention_block.attn_medium}
+    x = torch.rand(2, 3, 4, 84, 84)
+    with capture_attention(branch, sample=(1, 2)) as capture:
+        model(x)
+    with capture_attention(branch) as reference:
+        model(x[1:2, 2])
+    item, = capture.maps
+    assert item.sample == (1, 2)
+    torch.testing.assert_close(item.weights, reference.maps[0].weights)
 
 
 @pytest.mark.parametrize("section,key,value", [
@@ -126,9 +159,10 @@ def test_pixel_boundary_is_shared_and_scales_once():
     ("vision", "se_reduction_ratio", 2), ("vision", "attention_dropout", True),
     ("memory", "learnable_init", 1), ("memory", "layers", True), ("memory", "cell", "RNN"),
     ("memory", "hidden_size", 0), ("value", "dueling", 0), ("value", "noise", "bad"),
-    ("value", "hidden_dims", []), ("value", "hidden_dims", [3, True]), ("value", "quantiles", 0),
+    ("value", "hidden_dims", "empty"), ("value", "hidden_dims", [3, True]), ("value", "quantiles", 0),
     ("value", "actions", -1), ("value", "ensemble_size", False), ("value", "sigma_init", float("nan")),
-    ("value", "sigma_init", -1), ("value", "typo", 1),
+    ("value", "sigma_init", -1), ("value", "sigma_init", 1e300),
+    ("value", "sigma_init", 10**400), ("value", "typo", 1),
 ])
 def test_invalid_settings_rejected_before_construction(section, key, value):
     data = asdict(FULL)
