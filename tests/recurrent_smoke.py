@@ -30,6 +30,27 @@ def assert_equal(actual, expected, path="state"):
         assert actual == expected, path
 
 
+def assert_snapshot(actual, expected):
+    replay = expected["sections"]["replay"]["state"]
+    if replay.keys() == {"items"}:
+        sections = dict(actual["sections"])
+        native = sections["replay"]["state"]
+        assert native["version"] == 1
+        sections["replay"] = {**sections["replay"], "state": {"items": native["items"]}}
+        actual = {**actual, "sections": sections}
+    assert_equal(actual, expected)
+
+
+def assert_continuation(actual, expected):
+    batch = actual["batch"]
+    if expected["after"]["sections"]["replay"]["state"].keys() == {"items"}:
+        batch = {name: value for name, value in batch.items() if value is not None}
+    assert_equal(batch, expected["batch"], "batch")
+    assert_equal({k: v for k, v in actual.items() if k not in ("after", "batch")},
+                 {k: v for k, v in expected.items() if k not in ("after", "batch")}, "continuation")
+    assert_snapshot(actual["after"], expected["after"])
+
+
 def main(mode, config_path, artifact, cell=None):
     torch.set_num_threads(1)
     config = SmokeConfig.read(config_path)
@@ -50,7 +71,7 @@ def main(mode, config_path, artifact, cell=None):
         receipt = torch.load(artifact, map_location="cpu", weights_only=True)
         state = receipt["state"]
         learner = RecurrentLearner.load_state_dict(state, build=build)
-        assert_equal(learner.state_dict(), state)
+        assert_snapshot(learner.state_dict(), state)
     else:
         raise ValueError("expected save or restore")
     learner.collect(config.update_interval)
@@ -62,7 +83,7 @@ def main(mode, config_path, artifact, cell=None):
         with Path(artifact).open("xb") as stream:
             torch.save({"state": state, "continuation": continuation}, stream)
     else:
-        assert_equal(continuation, receipt["continuation"], "continuation")
+        assert_continuation(continuation, receipt["continuation"])
     print(json.dumps({
         "mode": mode, "saved": state["learner_counters"], "after": vars(learner.counters),
         "cell": config.cell, "next_loss": loss, "score": score,

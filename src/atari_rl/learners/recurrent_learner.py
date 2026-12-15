@@ -3,44 +3,17 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import math
-from typing import Generic, Literal, Protocol, TypeVar
+from typing import Generic, Literal, TypeVar
 
 import torch
 from torch import Tensor, nn
 
 from ..counters import sequence_positions
-
-
-class Stateful(Protocol):
-    def state_dict(self) -> dict: ...
-    def load_state_dict(self, state: dict) -> None: ...
+from ..replay import Batch, Replay, Sampler
 
 
 Item = TypeVar("Item")
-
-
-class Batch(Protocol):
-    """Positions use [batch, time]. The sampler owns the remaining fields."""
-    learning_mask: Tensor
-    burn_in_mask: Tensor
-
-    def validate(self) -> None: ...
-
-
 Sample = TypeVar("Sample", bound=Batch)
-
-
-class Replay(Stateful, Protocol[Item]):
-    def validate_history(self, counters: "Counters") -> None: ...
-    def append(self, item: Item) -> None: ...
-    def __len__(self) -> int: ...
-    def __getitem__(self, index: int) -> Item: ...
-
-
-class Sampler(Stateful, Protocol[Item, Sample]):
-    rng_coverage: str | None
-
-    def sample(self, replay: Replay[Item], size: int) -> Sample: ...
 
 
 @dataclass

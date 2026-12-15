@@ -12,10 +12,11 @@ if __name__ == "__main__":
 import torch
 
 from atari_rl.learners import RecurrentLearner
-from atari_rl.learners.diagnostic import Sequence, SequenceStore, SmokeConfig, UniformSampler
+from atari_rl.learners.diagnostic import SmokeConfig
 from atari_rl.learners.recurrent_learner import Schedule
 from atari_rl.models import AdvancedModelConfig, build_advanced_model, build_model_pair
-from recurrent_smoke import assert_equal
+from atari_rl.replay import Sequence, SequenceSpec, SequenceStore, UniformSampler
+from recurrent_smoke import assert_continuation, assert_equal, assert_snapshot
 
 
 CONFIGS = Path(__file__).parents[1] / "configs"
@@ -33,27 +34,32 @@ def small(cell="LSTM", learned=True, dueling=True):
     )
 
 
-def build(config):
+def build(config, *, image_replay=True):
     smoke = replace(SmokeConfig.read(CONFIGS / "recurrent_smoke.toml"),
                     input_size=prod(config.chw), actions=config.value.actions,
                     hidden_size=config.memory.hidden_size, cell=config.memory.cell.lower())
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(smoke.seed)
         online, target = build_model_pair(config)
+    raw_pixels = config.encoding == "raw_uint8"
+    spec = SequenceSpec(capacity=smoke.capacity, sequence_length=smoke.sequence_length,
+                        observation_shape=config.chw if image_replay else (smoke.input_size,),
+                        observation_dtype="uint8" if raw_pixels else "float32", actions=smoke.actions)
 
     def images(index):
         pixels = torch.arange(smoke.sequence_length * smoke.input_size)
-        return ((pixels + 17 * index) % 256).float().reshape(smoke.sequence_length, *config.chw) / 255
+        pixels = ((pixels + 17 * index) % 256).reshape(smoke.sequence_length, *config.chw)
+        return pixels.to(torch.uint8) if raw_pixels else pixels.float() / 255
 
     def collect(model, index):
         obs = images(index)
         q, _ = model(obs.unsqueeze(0))
         actions = q[0].mean((1, 3)).argmax(-1)
-        # Adapt only at the existing [T,F] synthetic store boundary.
-        return Sequence(obs.flatten(1), actions), len(actions)
+        return Sequence(obs if image_replay else obs.flatten(1), actions), len(actions)
 
     def predict(model, batch):
-        return model(batch.observations.unflatten(-1, config.chw))[0]
+        obs = batch.observations
+        return model(obs if image_replay else obs.unflatten(-1, config.chw))[0]
 
     def targets(model, batch):
         offsets = torch.linspace(-1., 1., smoke.actions).unsqueeze(-1)
@@ -71,7 +77,8 @@ def build(config):
         model_spec=config.model_spec, config={"model": asdict(config), "smoke": asdict(smoke)},
         online=online, target=target,
         optimizer=torch.optim.Adam((p for p in online.parameters() if p.requires_grad), lr=smoke.learning_rate),
-        replay=SequenceStore(smoke), sampler=UniformSampler(smoke.seed), batch_size=smoke.batch_size,
+        replay=SequenceStore(spec, allow_legacy=not image_replay),
+        sampler=UniformSampler(smoke.seed), batch_size=smoke.batch_size,
         schedule=Schedule(smoke.learning_starts, smoke.update_interval), collector=collect,
         evaluator=evaluate, targets=targets, loss=loss, gradient_policy="dense",
     )
@@ -110,6 +117,7 @@ def step(learner, count):
 def main(mode, cell, path):
     torch.set_num_threads(1)
     config = small(cell, learned=cell == "LSTM", dueling=cell == "LSTM")
+    image_replay = True
     if mode == "save":
         if cell == "LSTM":
             with torch.no_grad():
@@ -126,8 +134,16 @@ def main(mode, cell, path):
         receipt = torch.load(path, weights_only=True, map_location="cpu")
         state = receipt["state"]
         assert AdvancedModelConfig.from_dict(state["config"]["model"]) == config
-        learner = RecurrentLearner.load_state_dict(state, build=lambda: build(config))
-        assert_equal(learner.state_dict(), state)
+        replay = state["sections"]["replay"]["state"]
+        if replay.keys() == {"items"}:
+            image_replay = False
+        else:
+            shape = replay["spec"]["observation_shape"]
+            if shape not in (config.chw, (prod(config.chw),)):
+                raise ValueError("unsupported observation shape for the image replay diagnostic")
+            image_replay = shape == config.chw
+        learner = RecurrentLearner.load_state_dict(state, build=lambda: build(config, image_replay=image_replay))
+        assert_snapshot(learner.state_dict(), state)
     else:
         raise ValueError("expected save or restore")
 
@@ -136,12 +152,16 @@ def main(mode, cell, path):
         with Path(path).open("xb") as stream:
             torch.save(dict(state=state, continuation=continuation), stream)
     else:
-        assert_equal(continuation, receipt["continuation"])
-    batch = continuation["batch"]["observations"].unflatten(-1, config.chw)
+        assert_continuation(continuation, receipt["continuation"])
+    stored_shape = list(continuation["batch"]["observations"].shape)
+    batch = continuation["batch"]["observations"]
+    if not image_replay:
+        batch = batch.unflatten(-1, config.chw)
     with torch.no_grad():
         q, _ = learner.online.eval()(batch)
     assert q.shape == (3, 5, 2, 4, 7)
     print(json.dumps(dict(mode=mode, cell=cell, config=learner.config, input=list(batch.shape),
+                          sampled_observations=stored_shape,
                           output=list(q.shape), next_loss=continuation["loss"], score=continuation["score"],
                           counters=vars(learner.counters), components=continuation["evidence"],
                           adam_slots=len(learner.optimizer.state), target_unchanged=True), allow_nan=False))
