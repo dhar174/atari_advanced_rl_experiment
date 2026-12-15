@@ -18,6 +18,63 @@ The [native recurrent learner diagnostic](docs/recurrent-learner.md) exercises
 synthetic CPU collection, sampling, gradient updates and fresh-process state
 reconstruction independently of the Assault runner.
 
+## Native advanced model
+
+[The construction fixture](configs/advanced_model.toml) builds the C7 model
+directly in PyTorch. It uses the C10 visual defaults (256 attention channels,
+four attention heads and 512 output features), a 512-wide LSTM and ten
+dueling ensemble members. Four actions follow the notebook's Breakout
+example. The 200 quantiles come from the pinned QR-DQN default. Set the
+action count explicitly when using a different environment.
+
+```python
+import torch
+from atari_rl.models import AdvancedModelConfig, build_model_pair
+
+config = AdvancedModelConfig.read("configs/advanced_model.toml")
+online, target = build_model_pair(config)
+frames = torch.zeros(1, 2, *config.chw, dtype=torch.uint8)
+with torch.no_grad():
+    online.eval()
+    quantiles, state = online(frames)
+    last = quantiles[:, -1]  # [batch, ensemble, action, quantile]
+    next_q, state = online(frames[:, 0], state=state, head_idx=0)
+```
+
+The model calls `prepare_atari_pixels` once for raw uint8 or explicitly
+declared unit float32 pixels. Only the feedforward CNN and projection flatten
+batch and time. The memory core returns every timestep. BCHW input keeps a
+time axis of length one. All-head output is [B,T,K,A,N] and a selected head
+returns [B,T,A,N]. The ensemble size is independent of visual attention heads.
+Set `value.hidden_dims = []` to connect recurrent features directly to the
+ensemble heads. Attention capture can select the original batch and timestep.
+
+Omit state to expand fixed or learned templates, or pass `initial_state(B)`
+or a previous return value. Each tensor is [layers,B,hidden] in the feature
+dtype and device. Under autocast the recurrent backend also accepts caller
+state in its supported floating-point types. LSTM uses (h,c) and GRU uses h. Callers own the state
+and decide where to detach it. The model caches no actor history.
+
+Training uses stored factorized noise. Call `reset_noise()` before the next
+forward, once backward has finished for every forward using the old noise.
+Evaluation uses mean weights. The per-call `noisy` override
+controls just the noisy layers, so use `eval()` to disable visual dropout.
+The model pair starts with equal tensors and independent storage. The native
+learner controls target mode and gradients. Its state hooks accept
+`config.model_spec` and `dataclasses.asdict(config)`. Use
+`AdvancedModelConfig.from_dict` to rebuild settings before loading tensors.
+
+Run `uv run --frozen pytest -q -ra tests/test_advanced_*.py` for construction
+and reconstruction checks. [The CPU diagnostic](tests/advanced_smoke.py)
+blocks SB3 imports, exercises the full configuration on one frame, then
+uses smaller widths and synthetic image sequences for two Adam steps.
+It disables dropout and retains sampled noise in the checkpoint so the
+next update can be compared exactly without a global RNG snapshot.
+The objective is synthetic regression. Actor chronology, replay design,
+distributional targets, optimizer policy, bootstrap membership and exploration
+remain separate roadmap work. These checks establish no Atari score or P1
+resource claim.
+
 ## Run the Assault reference
 
 On Linux x86-64, install [uv](https://docs.astral.sh/uv/) and use the checked-in Python version and dependency lock.

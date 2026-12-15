@@ -24,7 +24,10 @@ jobs:
       matrix:
         include:
           - check: Recurrent learner contracts
-            targets: tests/test_recurrent_learner.py tests/test_recurrent_learner_state.py
+            targets: >-
+              tests/test_recurrent_learner.py tests/test_recurrent_learner_state.py
+              tests/test_advanced_model.py tests/test_advanced_value.py
+              tests/test_advanced_model_integration.py
           - check: Full pinned CPU regression suite
             targets: ""
     env:

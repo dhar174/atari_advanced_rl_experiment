@@ -1,0 +1,36 @@
+# Native construction fixture from C7 and C10. No training or replay settings.
+version = 1
+encoder = "atari_cnn_final"
+encoding = "raw_uint8"
+chw = [4, 84, 84]
+
+[vision]
+features_dim = 512
+d_model = 256
+num_heads = 4
+ff_dim = 512
+coord_mode = "sinusoidal"
+coord_num_freq = 4
+coord_normalize = true
+se_mode = "expanded"
+init_profile = "role_aware"
+spatial_dropout = 0.0
+residual_dropout = 0.1
+attention_dropout = 0.1
+attention_mlp_dropout = 0.1
+
+[memory]
+cell = "LSTM"
+hidden_size = 512
+layers = 1
+learnable_init = false
+
+[value]
+# Breakout example action count and pinned QR-DQN quantile default.
+actions = 4
+quantiles = 200
+ensemble_size = 10
+hidden_dims = [512]
+dueling = true
+noise = "factorized"
+sigma_init = 0.5

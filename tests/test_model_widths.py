@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 from unittest.mock import patch
 
 import gymnasium as gym
@@ -17,6 +19,26 @@ from atari_rl.vision import AtariCNN_Final, SB3AtariCNN_Final
 
 CONFIG = Path(__file__).resolve().parents[1] / "configs/assault.toml"
 SMALL = dict(d_model=12, features_dim=20, ff_dim=17, num_heads=4)
+
+
+def test_legacy_sb3_extractor_export_and_pickle_in_fresh_process():
+    script = r"""
+import pickle
+import sys
+import atari_rl.vision as vision
+
+assert "stable_baselines3" not in sys.modules
+assert "SB3AtariCNN_Final" in dir(vision)
+assert "stable_baselines3" not in sys.modules
+
+# Protocol 0 GLOBAL reference used by historical class pickles.
+reference = b"catari_rl.vision\nSB3AtariCNN_Final\n"
+archived = pickle.loads(reference + b".")
+from atari_rl.vision import *
+assert archived is vision.SB3AtariCNN_Final is SB3AtariCNN_Final
+assert pickle.dumps(archived, protocol=0).startswith(reference)
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
 
 
 @pytest.fixture(scope="module", autouse=True)
