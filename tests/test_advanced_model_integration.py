@@ -22,6 +22,7 @@ def test_fresh_process_image_continuation(tmp_path, cell):
         assert info.pop("mode") == mode
         assert info["cell"] == cell
         assert info["input"] == [3, 5, 4, 84, 84]
+        assert info["sampled_observations"] == [3, 5, 4, 84, 84]
         assert info["output"] == [3, 5, 2, 4, 7]
         assert info["counters"]["optimizer_updates"] == 2
         assert info["target_unchanged"]

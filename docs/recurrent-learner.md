@@ -55,6 +55,34 @@ Schedule units are complete sequences. An update is eligible after crossing
 learning start and each configured interval thereafter. An update consumes
 the latest crossed boundary. Skipping boundaries never banks extra updates.
 
+## Native sequence replay
+
+[The replay module](../src/atari_rl/replay.py) provides a fixed-size CPU FIFO
+and an independent uniform sampler. A `SequenceSpec` declares capacity in
+complete sequences, the number of action positions, observation shape and
+dtype, and the discrete action count. The spec also declares whether rows
+carry a successor observation and transition metadata.
+
+| Batch field | Shape and meaning |
+|---|---|
+| Observations | `[B,O,...]` with `O=T` for the diagnostic or `O=T+1` with a successor. The observation dtype is preserved. |
+| Actions | `[B,T]` int64 indices, where `T` is the number of action positions in each row. |
+| Learning and burn-in masks | Separate bool tensors of shape `[B,T]`. Omit both per row to mark every position for learning. |
+| Rewards, termination, and truncation | When declared, all three are `[B,T]` and require a successor. Reward is float32 and each end flag is bool. |
+
+The FIFO copies inputs and returns owned tensors on reads, sampling, and
+snapshots. The sampler draws distinct rows using a private CPU generator.
+The learner snapshot records replay schema version, spec and ordered rows
+separately from generator state. Both components validate incoming state
+before replacing live state. The diagnostics can also load their earlier
+unversioned replay rows using the saved learner configuration.
+
+The CPU FIFO accepts caller-assembled rows. R07 will define episode and
+pre-state semantics. Frame-addressed sequences, generation-safe identifiers,
+head membership, sampling probabilities, and importance weights retain their
+later roadmap owners. The Assault runner keeps its existing SB3 replay and
+checkpoint path.
+
 ## Diagnostic choices and limitations
 
 The [fixture](../src/atari_rl/learners/diagnostic.py) builds two independent
@@ -83,8 +111,8 @@ in-memory reconstruction hook with a test serialization example. The
 Assault checkpoint loader, manifest and recovery CLI use their existing format.
 
 The [feature inventory](feature-inventory.md) retains ADV-01 through ADV-05.
-Issues #28–#31 cover full model assembly, native sequence replay, SB3 adapters
-and the vision/memory split. R07–R11 cover actor chronology, recurrent targets,
+Issues #30 and #31 cover SB3 service adapters and the vision/memory split.
+R07–R11 cover actor chronology, recurrent targets,
 n-step quantile learning, final optimizer and target policies, and exploration.
 See [Gate 1](../reports/04_EXPERIMENTS_AND_ACCEPTANCE.md) for the remaining
 integration evidence.
