@@ -67,11 +67,12 @@ carry a successor observation and transition metadata.
 |---|---|
 | Observations | `[B,O,...]` with `O=T` for the diagnostic or `O=T+1` with a successor. The observation dtype is preserved. |
 | Actions | `[B,T]` int64 indices, where `T` is the number of action positions in each row. |
-| Learning and burn-in masks | Separate bool tensors of shape `[B,T]`. Omit both per row to mark every position for learning. |
+| Learning and burn-in masks | Separate bool tensors of shape `[B,T]`. Each row needs a learning position. Omit both masks to mark every position for learning. |
 | Rewards, termination, and truncation | When declared, all three are `[B,T]` and require a successor. Reward is float32 and each end flag is bool. |
 
 The FIFO copies inputs and returns owned tensors on reads, sampling, and
-snapshots. The sampler draws distinct rows using a private CPU generator.
+snapshots. The sampler draws distinct rows using a private CPU generator and
+advances it only after validating the assembled batch.
 The learner snapshot records replay schema version, spec and ordered rows
 separately from generator state. Both components validate incoming state
 before replacing live state. The diagnostics can also load their earlier

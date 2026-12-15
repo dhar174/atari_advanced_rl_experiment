@@ -88,6 +88,18 @@ def test_corruption_is_rejected_without_mutating_source(corrupt, reason):
     assert_equal(source.state_dict(), before)
 
 
+@pytest.mark.parametrize("size", [True, 1.0])
+def test_checkpoint_requires_integer_replay_size(size):
+    source = build()
+    source.collect()
+    before = source.state_dict()
+    state = source.state_dict()
+    state["sections"]["replay"]["size"] = size
+    with pytest.raises(ValueError, match="replay size"):
+        RecurrentLearner.load_state_dict(state, build=build)
+    assert_equal(source.state_dict(), before)
+
+
 @pytest.mark.parametrize("additional", [0, 35])
 def test_reject_coordinated_replay_truncation(additional):
     learner = trained()

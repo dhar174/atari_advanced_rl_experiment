@@ -145,6 +145,8 @@ class SequenceBatch:
         if (self.actions < 0).any():
             raise ValueError("action indices must be nonnegative")
         _validate_masks(self.learning_mask, self.burn_in_mask, self.actions.shape)
+        if not self.learning_mask.any(dim=1).all():
+            raise ValueError("each replay sequence needs valid learning positions")
         _validate_transitions(self.rewards, self.terminated, self.truncated, self.actions.shape,
                               successor=obs.shape[1] == t + 1)
 
@@ -173,6 +175,8 @@ class SequenceStore:
             raise ValueError("invalid replay action indices")
         if item.learning_mask is not None or item.burn_in_mask is not None:
             _validate_masks(item.learning_mask, item.burn_in_mask, actions.shape)
+            if not item.learning_mask.any():
+                raise ValueError("each replay sequence needs valid learning positions")
         have_metadata = any(value is not None for value in (item.rewards, item.terminated, item.truncated))
         if have_metadata != spec.transition_metadata:
             raise ValueError("replay transition metadata disagrees with the sequence spec")
@@ -245,21 +249,27 @@ class UniformSampler:
         occupancy = len(replay)
         if type(size) is not int or not 1 <= size <= occupancy:
             raise ValueError("sample size must be positive and no greater than replay occupancy")
-        positions = torch.randperm(occupancy, generator=self._generator, device="cpu")[:size].tolist()
+        generator = self._generator.clone_state()
+        positions = torch.randperm(occupancy, generator=generator, device="cpu")[:size].tolist()
         rows = [replay[index] for index in positions]
-        actions = torch.stack([row.actions for row in rows])
-        learning = torch.stack([torch.ones_like(row.actions, dtype=torch.bool)
-                                if row.learning_mask is None else row.learning_mask for row in rows])
-        burn_in = torch.stack([torch.zeros_like(row.actions, dtype=torch.bool)
-                               if row.burn_in_mask is None else row.burn_in_mask for row in rows])
+        if any((row.learning_mask is None) != (row.burn_in_mask is None) for row in rows):
+            raise ValueError("replay rows must supply both position masks or omit both")
+        actions = _stack_column("actions", [row.actions for row in rows])
+        learning = _stack_column("learning_mask", [torch.ones_like(row.actions, dtype=torch.bool)
+                                 if row.learning_mask is None else row.learning_mask for row in rows])
+        burn_in = _stack_column("burn_in_mask", [torch.zeros_like(row.actions, dtype=torch.bool)
+                                if row.burn_in_mask is None else row.burn_in_mask for row in rows])
 
         def optional(name: str) -> Tensor | None:
             values = [getattr(row, name) for row in rows]
-            return None if all(value is None for value in values) else torch.stack(values)
+            return None if all(value is None for value in values) else _stack_column(name, values)
 
-        return SequenceBatch(torch.stack([row.observations for row in rows]), actions, learning, burn_in,
-                             rewards=optional("rewards"), terminated=optional("terminated"),
-                             truncated=optional("truncated"))
+        observations = _stack_column("observations", [row.observations for row in rows])
+        batch = SequenceBatch(observations, actions, learning, burn_in, rewards=optional("rewards"),
+                              terminated=optional("terminated"), truncated=optional("truncated"))
+        batch.validate()
+        self._generator = generator
+        return batch
 
     def state_dict(self) -> dict:
         return {"generator": self._generator.get_state()}
@@ -276,3 +286,13 @@ class UniformSampler:
         except RuntimeError as exc:
             raise ValueError("invalid sampler generator state") from exc
         self._generator = replacement
+
+
+def _stack_column(name: str, values: list[Tensor | None]) -> Tensor:
+    first = values[0]
+    if not _cpu_tensor(first) or any(
+        not _cpu_tensor(value) or value.shape != first.shape or value.dtype != first.dtype
+        for value in values
+    ):
+        raise ValueError(f"replay {name} must have matching CPU tensor shape and dtype across rows")
+    return torch.stack(values)

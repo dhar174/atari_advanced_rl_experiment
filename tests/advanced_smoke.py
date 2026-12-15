@@ -41,13 +41,15 @@ def build(config, *, image_replay=True):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(smoke.seed)
         online, target = build_model_pair(config)
+    raw_pixels = config.encoding == "raw_uint8"
     spec = SequenceSpec(capacity=smoke.capacity, sequence_length=smoke.sequence_length,
                         observation_shape=config.chw if image_replay else (smoke.input_size,),
-                        observation_dtype="float32", actions=smoke.actions)
+                        observation_dtype="uint8" if raw_pixels else "float32", actions=smoke.actions)
 
     def images(index):
         pixels = torch.arange(smoke.sequence_length * smoke.input_size)
-        return ((pixels + 17 * index) % 256).float().reshape(smoke.sequence_length, *config.chw) / 255
+        pixels = ((pixels + 17 * index) % 256).reshape(smoke.sequence_length, *config.chw)
+        return pixels.to(torch.uint8) if raw_pixels else pixels.float() / 255
 
     def collect(model, index):
         obs = images(index)
@@ -132,7 +134,14 @@ def main(mode, cell, path):
         receipt = torch.load(path, weights_only=True, map_location="cpu")
         state = receipt["state"]
         assert AdvancedModelConfig.from_dict(state["config"]["model"]) == config
-        image_replay = state["sections"]["replay"]["state"].keys() != {"items"}
+        replay = state["sections"]["replay"]["state"]
+        if replay.keys() == {"items"}:
+            image_replay = False
+        else:
+            shape = replay["spec"]["observation_shape"]
+            if shape not in (config.chw, (prod(config.chw),)):
+                raise ValueError("unsupported observation shape for the image replay diagnostic")
+            image_replay = shape == config.chw
         learner = RecurrentLearner.load_state_dict(state, build=lambda: build(config, image_replay=image_replay))
         assert_snapshot(learner.state_dict(), state)
     else:

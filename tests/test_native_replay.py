@@ -129,6 +129,45 @@ def test_sampler_and_replay_round_trip_after_eviction():
     assert torch.equal(fresh[0].observations, store[0].observations)
 
 
+def test_burn_in_only_rows_cannot_make_the_learner_ready():
+    config = SmokeConfig(seed=42, cell="lstm", input_size=3, hidden_size=5, actions=4,
+                         sequence_length=2, capacity=3, batch_size=1, learning_starts=1,
+                         update_interval=1, learning_rate=0.001)
+    learner = build_diagnostic(config)
+    before = learner.state_dict()
+    row = replace(feature_row(0), learning_mask=torch.zeros(2, dtype=torch.bool),
+                  burn_in_mask=torch.ones(2, dtype=torch.bool))
+    learner.collector = lambda *_: (row, 2)
+    with pytest.raises(ValueError, match="learning positions"):
+        learner.collect()
+    assert not learner.can_update()
+    assert_equal(learner.state_dict(), before)
+
+
+@pytest.mark.parametrize("mutate,message", [
+    (lambda row: replace(row, observations=row.observations.float()), "observations"),
+    (lambda row: replace(row, actions=row.actions.int()), "actions"),
+    (lambda row: replace(row, rewards=row.rewards.long()), "rewards"),
+    (lambda row: replace(row, rewards=torch.tensor([float("nan"), 0.])), "finite"),
+    (lambda row: replace(row, truncated=None), "truncated"),
+    (lambda row: replace(row, learning_mask=None), "both position masks"),
+])
+def test_invalid_backend_rows_do_not_promote_or_advance_rng(mutate, message):
+    class Backend(SequenceStore):
+        def __getitem__(self, index):
+            row = super().__getitem__(index)
+            return mutate(row) if index == 1 else row
+
+    store = Backend(PIXELS)
+    store.append(pixel_row(0))
+    store.append(pixel_row(1))
+    sampler = UniformSampler(5)
+    before = sampler.state_dict()
+    with pytest.raises(ValueError, match=message):
+        sampler.sample(store, 2)
+    assert_equal(sampler.state_dict(), before)
+
+
 def test_invalid_sampling_and_loads_preserve_live_state():
     store = SequenceStore(FEATURES)
     sampler = UniformSampler(5)

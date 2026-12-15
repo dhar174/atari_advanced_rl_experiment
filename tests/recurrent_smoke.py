@@ -42,13 +42,13 @@ def assert_snapshot(actual, expected):
 
 
 def assert_continuation(actual, expected):
-    assert_snapshot(actual["after"], expected["after"])
     batch = actual["batch"]
     if expected["after"]["sections"]["replay"]["state"].keys() == {"items"}:
         batch = {name: value for name, value in batch.items() if value is not None}
     assert_equal(batch, expected["batch"], "batch")
     assert_equal({k: v for k, v in actual.items() if k not in ("after", "batch")},
                  {k: v for k, v in expected.items() if k not in ("after", "batch")}, "continuation")
+    assert_snapshot(actual["after"], expected["after"])
 
 
 def main(mode, config_path, artifact, cell=None):

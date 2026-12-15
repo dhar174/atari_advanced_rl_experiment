@@ -163,8 +163,11 @@ def _restore(learner, state):
     _adam(learner, state["optimizer_state"], counters.optimizer_updates)
     if not _same_metadata(state["optimizer_steps"], _active_steps(learner)):
         raise ValueError("inconsistent Adam step history")
+    replay_size = sections["replay"]["size"]
+    if type(replay_size) is not int or not 0 <= replay_size <= counters.collected_sequences:
+        raise ValueError("invalid checkpoint replay size")
     learner.replay.load_state_dict(sections["replay"]["state"])
-    if len(learner.replay) != sections["replay"]["size"] or len(learner.replay) > counters.collected_sequences:
+    if len(learner.replay) != replay_size:
         raise ValueError("replay size mismatch")
     learner.replay.validate_history(counters)
     learner.sampler.load_state_dict(sections["sampler"]["state"])
