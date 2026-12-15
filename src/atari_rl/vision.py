@@ -30,6 +30,21 @@ from .se_capacity import (
     DEFAULT_SE_MODE, HISTORICAL_SE_MULTIPLIER, SE_STAGE_CHANNELS, positive_int, resolve_se_capacity,
 )
 
+__all__ = [
+    "AtariCNN_Final",
+    "CoordConv2d",
+    "FiLMGatedConv2d",
+    "FiLMGatedDWConv2d",
+    "GatedConv2d",
+    "MultiScaleAttentionBlock",
+    "ResidualGatedBlock",
+    "SB3AtariCNN_Final",
+    "SEBlock",
+    "SimpleAttentionBlock",
+    "initialize_vision",
+    "sinusoidal_frequency_bands",
+]
+
 _base_coord_cache = {}
 
 
@@ -907,4 +922,8 @@ def __getattr__(name: str):
     if name == "SB3AtariCNN_Final":
         from ._sb3_vision import SB3AtariCNN_Final
         return SB3AtariCNN_Final
-    raise AttributeError(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
