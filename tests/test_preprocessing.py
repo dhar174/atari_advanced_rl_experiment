@@ -112,7 +112,7 @@ class FixedPixels(gym.spaces.Box):
 
 
 def test_extractor_sizes_on_a_prepared_float_observation_space(monkeypatch):
-    from atari_rl.vision import AtariCNN_Final, SB3AtariCNN_Final
+    from atari_rl.vision import AtariVisualEncoder, SB3AtariCNN_Final
 
     class PreparedPixels(gym.spaces.Box):
         def sample(self, mask=None, probability=None):
@@ -120,13 +120,13 @@ def test_extractor_sizes_on_a_prepared_float_observation_space(monkeypatch):
 
     space = PreparedPixels(0.0, 1.0, SHAPE, np.float32)
     seen = []
-    original = AtariCNN_Final.forward
+    original = AtariVisualEncoder.forward
 
     def record(self, pixels, *args, **kwargs):
         seen.append(pixels.detach().clone())
         return original(self, pixels, *args, **kwargs)
 
-    monkeypatch.setattr(AtariCNN_Final, "forward", record)
+    monkeypatch.setattr(AtariVisualEncoder, "forward", record)
     torch.set_num_threads(2)
     extractor = SB3AtariCNN_Final(space, features_dim=16).eval()
     expected = torch.from_numpy(space.sample()[None])
@@ -154,16 +154,16 @@ def test_real_cnn_probe_online_and_target_are_normalized(monkeypatch):
     from atari_rl.config import load_config
     from atari_rl.preprocessing import prepare_atari_pixels
     from atari_rl.training import build_model
-    from atari_rl.vision import AtariCNN_Final
+    from atari_rl.vision import AtariVisualEncoder
 
     seen = []
-    original = AtariCNN_Final.forward
+    original = AtariVisualEncoder.forward
 
     def record(self, pixels, *args, **kwargs):
         seen.append(pixels.detach().clone())
         return original(self, pixels, *args, **kwargs)
 
-    monkeypatch.setattr(AtariCNN_Final, "forward", record)
+    monkeypatch.setattr(AtariVisualEncoder, "forward", record)
     torch.set_num_threads(2)
     env = DummyVecEnv([ProbeImages])
     try:

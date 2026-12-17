@@ -32,6 +32,7 @@ from .se_capacity import (
 
 __all__ = [
     "AtariCNN_Final",
+    "AtariVisualEncoder",
     "CoordConv2d",
     "FiLMGatedConv2d",
     "FiLMGatedDWConv2d",
@@ -574,15 +575,8 @@ def initialize_vision(root: nn.Module, profile: str = DEFAULT_INIT_PROFILE) -> N
     plan.apply()
 
 
-class AtariCNN_Final(nn.Module):
-    """
-    Combines:
-      - CoordConv
-      - Residual blocks (GatedConv, GroupNorm, SE)
-      - Multi-scale feature fusion
-      - Self-Attention
-      - Optional Recurrent Layer (LSTM/GRU) for partial observability
-    """
+class _AtariVisualBackbone(nn.Module):
+    """Shared convolution and attention stack up to fused visual features."""
 
     def __init__(
         self,
@@ -591,11 +585,6 @@ class AtariCNN_Final(nn.Module):
         num_heads=4,
         ff_dim=512,
         p_dropout=DEFAULT_P_DROPOUT,
-        use_rnn=False,
-        rnn_type="LSTM",  # could be GRU
-        rnn_hidden_size=512,
-        features_dim=512,
-        learnable_init: bool = False,
         *,
         coord_mode=DEFAULT_COORD_MODE,
         coord_num_freq=DEFAULT_COORD_NUM_FREQ,
@@ -610,10 +599,6 @@ class AtariCNN_Final(nn.Module):
         attention_mlp_dropout=None,
         coord_mlp_dropout=None,
     ):
-        d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
-            d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
-        )
-        rnn_type = normalize_rnn_type(rnn_type) if use_rnn else rnn_type
         super().__init__()
         dropout = resolve_model_dropout(dict(
             p_dropout=p_dropout, spatial_dropout=spatial_dropout, residual_dropout=residual_dropout,
@@ -626,9 +611,6 @@ class AtariCNN_Final(nn.Module):
             se_hidden_channels=se_hidden_channels,
         )
         hidden1, hidden2, hidden3 = (block["hidden_channels"] for block in se_capacity["blocks"])
-        self.use_rnn = use_rnn
-        self.rnn_type = rnn_type
-        self.rnn_hidden_size = rnn_hidden_size
         initial_channels, block2_channels, block3_channels = SE_STAGE_CHANNELS
         # Initial CoordConv
         self.coord_conv = CoordConv2d(
@@ -652,18 +634,16 @@ class AtariCNN_Final(nn.Module):
             dropout_prob=dropout["residual_dropout"], se_hidden_channels=hidden3,
         )
         num_groups = scale_group_count(d_model)
-        self.gn_small  = nn.GroupNorm(num_groups, d_model)
+        self.gn_small = nn.GroupNorm(num_groups, d_model)
         self.gn_medium = nn.GroupNorm(num_groups, d_model)
         self.gn_large  = nn.GroupNorm(num_groups, d_model)
 
-
         # Fuse multi-scale outputs
-        self.proj_small  = nn.Conv2d(initial_channels, d_model, kernel_size=1)
+        self.proj_small = nn.Conv2d(initial_channels, d_model, kernel_size=1)
 
         self.proj_medium = nn.Conv2d(block2_channels, d_model, kernel_size=1)
 
-        self.proj_large  = nn.Conv2d(block3_channels, d_model, kernel_size=1)
-
+        self.proj_large = nn.Conv2d(block3_channels, d_model, kernel_size=1)
 
         # Multi-scale Attention Block
         self.attention_block = MultiScaleAttentionBlock(
@@ -671,44 +651,6 @@ class AtariCNN_Final(nn.Module):
             attention_dropout=dropout["attention_dropout"],
             attention_mlp_dropout=dropout["attention_mlp_dropout"],
         )
-
-        # Optional RNN
-        if self.use_rnn:
-            # For both LSTM and GRU, shape is (num_layers, 1, hidden_size)
-            h0 = torch.zeros(1, 1, rnn_hidden_size)
-            if learnable_init:
-                self.h0 = nn.Parameter(h0)
-                # Optionally: nn.init.orthogonal_(self.h0)  # not required
-            else:
-                self.register_buffer("h0", h0)
-
-            if self.rnn_type == "LSTM":
-                c0 = torch.zeros(1, 1, rnn_hidden_size)
-                if learnable_init:
-                    self.c0 = nn.Parameter(c0)
-                    # Optionally: nn.init.orthogonal_(self.c0)
-                else:
-                      self.register_buffer("c0", c0)
-            if self.rnn_type == "LSTM":
-
-                self.rnn = nn.LSTM(
-                    input_size=d_model, hidden_size=rnn_hidden_size, batch_first=True
-                )
-
-
-            else:
-                self.rnn = nn.GRU(
-                    input_size=d_model, hidden_size=rnn_hidden_size, batch_first=True
-                )
-
-            # Final fully connected to get a final feature dimension (e.g. 512)
-            self.final_fc = nn.Linear(rnn_hidden_size, features_dim)
-        else:
-            # If no RNN, final fc from d_model to 512
-            self.final_fc = nn.Linear(d_model, features_dim)
-
-        # Initialize weights
-        self._initialize_weights()
 
     def _initialize_weights(self):
         initialize_vision(self, self.init_profile)
@@ -736,15 +678,15 @@ class AtariCNN_Final(nn.Module):
             ),
         }
 
-    def width_diagnostics(self) -> dict:
+    def _width_diagnostics(self, features_dim, rnn_hidden_size=None) -> dict:
         """Report realized layer widths and GroupNorm choices without a forward pass."""
         attention = self.attention_block.attn_small
         return {
             "d_model": self.proj_small.out_channels,
-            "features_dim": self.final_fc.out_features,
+            "features_dim": features_dim,
             "num_heads": attention.mha.num_heads,
             "ff_dim": attention.ff[0].out_features,
-            "rnn_hidden_size": self.rnn.hidden_size if self.use_rnn else None,
+            "rnn_hidden_size": rnn_hidden_size,
             "group_norm": {
                 name: {"channels": norm.num_channels, "groups": norm.num_groups}
                 for name, norm in self.named_modules() if isinstance(norm, nn.GroupNorm)
@@ -803,6 +745,147 @@ class AtariCNN_Final(nn.Module):
             "parameters": {name: tensor_statistics(parameters[name]) for name in representative},
         }
 
+    def _encode_frames(self, x):
+        if x.ndim not in (4, 5):
+            raise ValueError(f"Visual input must be 4D or 5D (B, [T,] C, H, W), got {tuple(x.shape)}")
+        batch_time = None
+        if x.ndim == 5:
+            batch, time = x.shape[:2]
+            if not batch or not time:
+                raise ValueError(
+                    f"Sequence input needs nonempty batch and time axes, got B={batch}, T={time}"
+                )
+            batch_time = (batch, time)
+            x = x.flatten(0, 1)
+        return self._fuse_frames(x, batch_time), batch_time
+
+    def _fuse_frames(self, x, batch_time):
+        # --- CNN Feature Extraction ---
+        x = self.coord_conv(x)  # (B*T, 32, H', W')
+        x = self.gn_initial(x)
+        x = F.silu(x)
+        x = self.dropout2d(x)
+
+        out1 = self.block1(x)  # (B*T, 32, H1, W1)
+        out2 = self.block2(out1)  # (B*T, 64, H2, W2)
+        out3 = self.block3(out2)  # (B*T, 64, H2, W2)
+
+        # --- Multi-scale Fusion ---
+        # --- Per-scale projection, no upsample, no concat ---
+        # Each output: (B*T, d_model, H, W)
+        small = F.silu(self.gn_small(self.proj_small(out1)))
+        medium = F.silu(self.gn_medium(self.proj_medium(out2)))
+        large  = F.silu(self.gn_large(self.proj_large(out3)))
+
+        # Flatten each for attention: (B*T, tokens, d_model)
+        def flatten_feats(feat):
+            BxT, d, H, W = feat.shape
+            return feat.view(BxT, d, H * W).transpose(1, 2)
+
+        small_feat = flatten_feats(small)
+        medium_feat = flatten_feats(medium)
+        large_feat = flatten_feats(large)
+
+        # Pass through multi-scale attention block
+        return self.attention_block(
+            small_feat, medium_feat, large_feat,
+            grids=(tuple(small.shape[-2:]), tuple(medium.shape[-2:]), tuple(large.shape[-2:])),
+            batch_time=batch_time,
+        )  # (B*T, d_model)
+
+    def forward(self, x):
+        fused, batch_time = self._encode_frames(x)
+        return fused.unflatten(0, batch_time) if batch_time is not None else fused
+
+    def _project_frames(self, x, projection):
+        fused, batch_time = self._encode_frames(x)
+        features = projection(fused)
+        return features.unflatten(0, batch_time) if batch_time is not None else features
+
+
+class AtariVisualEncoder(_AtariVisualBackbone):
+    """Map prepared unit-range BCHW or BTCHW pixels to [B,D] or [B,T,D]."""
+
+    def __init__(
+        self, n_input_channels=4, d_model=1024, num_heads=4, ff_dim=512,
+        p_dropout=DEFAULT_P_DROPOUT, *, features_dim=512, **visual_options,
+    ):
+        d_model, features_dim, num_heads, ff_dim, _ = validate_model_widths(
+            d_model, features_dim, num_heads, ff_dim, None, False,
+        )
+        super().__init__(n_input_channels, d_model, num_heads, ff_dim, p_dropout, **visual_options)
+        self.final_fc = nn.Linear(d_model, features_dim)
+        self._initialize_weights()
+
+    def width_diagnostics(self) -> dict:
+        return self._width_diagnostics(self.final_fc.out_features)
+
+    def forward(self, x):
+        return self._project_frames(x, self.final_fc)
+
+
+class AtariCNN_Final(_AtariVisualBackbone):
+    """Compatibility entry point for the original native extractor."""
+
+    def __init__(
+        self,
+        n_input_channels=4,
+        d_model=1024,
+        num_heads=4,
+        ff_dim=512,
+        p_dropout=DEFAULT_P_DROPOUT,
+        use_rnn=False,
+        rnn_type="LSTM",  # could be GRU
+        rnn_hidden_size=512,
+        features_dim=512,
+        learnable_init: bool = False,
+        *,
+        coord_mode=DEFAULT_COORD_MODE,
+        coord_num_freq=DEFAULT_COORD_NUM_FREQ,
+        coord_normalize=DEFAULT_COORD_NORMALIZE,
+        se_mode=DEFAULT_SE_MODE,
+        se_reduction_ratio=None,
+        se_hidden_channels=None,
+        init_profile=DEFAULT_INIT_PROFILE,
+        spatial_dropout=DEFAULT_SPATIAL_DROPOUT,
+        residual_dropout=DEFAULT_RESIDUAL_DROPOUT,
+        attention_dropout=None,
+        attention_mlp_dropout=None,
+        coord_mlp_dropout=None,
+    ):
+        d_model, features_dim, num_heads, ff_dim, rnn_hidden_size = validate_model_widths(
+            d_model, features_dim, num_heads, ff_dim, rnn_hidden_size, use_rnn,
+        )
+        rnn_type = normalize_rnn_type(rnn_type) if use_rnn else rnn_type
+        super().__init__(
+            n_input_channels, d_model, num_heads, ff_dim, p_dropout,
+            coord_mode=coord_mode, coord_num_freq=coord_num_freq, coord_normalize=coord_normalize,
+            se_mode=se_mode, se_reduction_ratio=se_reduction_ratio, se_hidden_channels=se_hidden_channels,
+            init_profile=init_profile, spatial_dropout=spatial_dropout, residual_dropout=residual_dropout,
+            attention_dropout=attention_dropout, attention_mlp_dropout=attention_mlp_dropout,
+            coord_mlp_dropout=coord_mlp_dropout,
+        )
+        self.use_rnn = use_rnn
+        self.rnn_type = rnn_type
+        self.rnn_hidden_size = rnn_hidden_size
+
+        if use_rnn:
+            names = ("h0", "c0") if rnn_type == "LSTM" else ("h0",)
+            for name in names:
+                template = torch.zeros(1, 1, rnn_hidden_size)
+                if learnable_init:
+                    self.register_parameter(name, nn.Parameter(template))
+                else:
+                    self.register_buffer(name, template)
+            cell = nn.LSTM if rnn_type == "LSTM" else nn.GRU
+            self.rnn = cell(d_model, rnn_hidden_size, batch_first=True)
+        self.final_fc = nn.Linear(rnn_hidden_size if use_rnn else d_model, features_dim)
+        self._initialize_weights()
+
+    def width_diagnostics(self) -> dict:
+        hidden_size = self.rnn.hidden_size if self.use_rnn else None
+        return self._width_diagnostics(self.final_fc.out_features, hidden_size)
+
     def _resolve_recurrent_state(self, hidden, sequence):
         batch = sequence.shape[0]
         lstm = isinstance(self.rnn, nn.LSTM)
@@ -851,70 +934,19 @@ class AtariCNN_Final(nn.Module):
         return validate(hidden, "GRU hidden")
 
     def forward(self, x, hidden=None):
-        """Encode frame stacks, optionally returning caller-owned recurrent state.
+        """Encode prepared BCHW or BTCHW pixels.
 
-        Feedforward input is (B, C, H, W) or (B, T, C, H, W).
-        The output preserves the leading batch and optional time dimensions.
-        Recurrent input is (B, T, C, H, W), with 4D treated as T=1.
-        Recurrent output is (final_features, final_state). State is an (h, c)
-        tuple for LSTM or a single h tensor for GRU, with each tensor shaped
-        (layers, B, hidden_size). None starts from the fixed or learned
-        templates. Supplied state is detached and no state is cached.
+        Feedforward output preserves batch and optional time. With recurrence,
+        BCHW is a single step and the returned pair contains [B,D] final-step
+        features and state ([L,B,H] tensors). Supplied state is detached.
         """
-        batch_time = None
-        if self.use_rnn or x.ndim == 5:
-            if x.ndim == 4:
-                x = x.unsqueeze(1)
-            elif x.ndim != 5:
-                raise ValueError(
-                    f"Recurrent input must be 4D or 5D (B, [T,] C, H, W), got {tuple(x.shape)}"
-                )
-            B, T, C, H, W = x.shape
-            if B == 0 or T == 0:
-                raise ValueError(f"Sequence input needs nonempty batch and time axes, got B={B}, T={T}")
-            batch_time = (B, T)
-            x = x.reshape(B * T, C, H, W)
-
-        # --- CNN Feature Extraction ---
-        x = self.coord_conv(x)  # (B*T, 32, H', W')
-        x = self.gn_initial(x)
-        x = F.silu(x)
-        x = self.dropout2d(x)
-
-        out1 = self.block1(x)  # (B*T, 32, H1, W1)
-        out2 = self.block2(out1)  # (B*T, 64, H2, W2)
-        out3 = self.block3(out2)  # (B*T, 64, H2, W2)
-
-        # --- Multi-scale Fusion ---
-        # --- Per-scale projection, no upsample, no concat ---
-        # Each output: (B*T, d_model, H, W)
-        small  = F.silu(self.gn_small(self.proj_small(out1)))
-        medium = F.silu(self.gn_medium(self.proj_medium(out2)))
-        large  = F.silu(self.gn_large(self.proj_large(out3)))
-
-        # Flatten each for attention: (B*T, tokens, d_model)
-        def flatten_feats(feat):
-            BxT, d, H, W = feat.shape
-            return feat.view(BxT, d, H*W).transpose(1, 2)
-
-        small_feat  = flatten_feats(small)
-        medium_feat = flatten_feats(medium)
-        large_feat  = flatten_feats(large)
-
-        # Pass through multi-scale attention block
-        fused = self.attention_block(
-            small_feat, medium_feat, large_feat,
-            grids=(tuple(small.shape[-2:]), tuple(medium.shape[-2:]), tuple(large.shape[-2:])),
-            batch_time=batch_time,
-        )  # (B*T, d_model)
-
-
-        if self.use_rnn:
-            sequence = fused.reshape(B, T, -1)
-            out, final_state = self.rnn(sequence, self._resolve_recurrent_state(hidden, sequence))
-            return self.final_fc(out[:, -1, :]), final_state
-        features = self.final_fc(fused)
-        return features.unflatten(0, batch_time) if batch_time is not None else features
+        if not self.use_rnn:
+            return self._project_frames(x, self.final_fc)
+        if x.ndim == 4:
+            x = x.unsqueeze(1)
+        sequence = super().forward(x)
+        out, final_state = self.rnn(sequence, self._resolve_recurrent_state(hidden, sequence))
+        return self.final_fc(out[:, -1, :]), final_state
 
 
 def __getattr__(name: str):

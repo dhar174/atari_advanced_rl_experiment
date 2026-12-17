@@ -9,7 +9,7 @@ from advanced_smoke import FULL, small
 from atari_rl.attention_diagnostics import capture_attention
 from atari_rl.models import AdvancedModelConfig, build_advanced_model, build_model_pair
 from atari_rl.models.memory import MemoryCore
-from atari_rl.vision import AtariCNN_Final
+from atari_rl.vision import AtariVisualEncoder
 
 
 @pytest.mark.parametrize("cell", ["LSTM", "GRU"])
@@ -19,10 +19,10 @@ from atari_rl.vision import AtariCNN_Final
 def test_sequence_and_single_step(cell, learned, dueling):
     config = small(cell, learned, dueling)
     model = build_advanced_model(config).eval()
-    assert isinstance(model.vision_encoder[0], AtariCNN_Final)
-    assert not model.vision_encoder[0].use_rnn
+    assert isinstance(model.vision_encoder[0], AtariVisualEncoder)
     core = model.memory_core
     assert isinstance(core.rnn, getattr(nn, cell))
+    assert [module for module in model.modules() if isinstance(module, nn.RNNBase)] == [core.rnn]
     templates = {"h0", "c0"} if cell == "LSTM" else {"h0"}
     assert set(dict(core.named_parameters(recurse=False))) == (templates if learned else set())
     assert set(dict(core.named_buffers())) == (set() if learned else templates)

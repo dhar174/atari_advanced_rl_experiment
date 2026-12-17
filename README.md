@@ -412,7 +412,25 @@ weights are not expected to match the old overwrite behavior.
 
 ### Native LSTM and GRU state
 
-Direct Python callers can construct `AtariCNN_Final(use_rnn=True,
+`atari_rl.vision.AtariVisualEncoder` accepts prepared unit-range Atari pixels
+with shape `[B,C,H,W]` or `[B,T,C,H,W]` and returns `[B,D]` or `[B,T,D]`.
+`C` contains the stacked frames for one observation. `T` counts observations
+at successive decision steps. SB3 uses this visual encoder and its own final
+projection and returns a single `[B,D]` tensor from `forward`.
+
+`atari_rl.models.memory.MemoryCore` accepts visual feature sequences `[B,T,F]`
+and explicit optional state. It returns `[B,T,H]` and the final state.
+`atari_rl.models.StatefulAtariExtractor` combines the fused visual features,
+memory, and the notebook's post-memory projections. Configure `raw_uint8`
+(the default) or `unit_float32` to declare the input encoding. A BCHW input
+produces a sequence of length one. Use `extractor(pixels, state)` for all
+`[B,T,D]` features and `extractor.final_features(pixels, state)` for the
+`[B,D]` final-step readout. Both calls return the new state after one pass.
+Use `extractor.initial_state(batch_size)` to obtain an explicit initial state,
+or omit state to use the configured fixed buffers or learned parameters.
+The caller decides when state is detached or reset.
+
+Existing direct Python callers can construct `AtariCNN_Final(use_rnn=True,
 rnn_type="LSTM")` or select `"GRU"`. Pass prepared frame stacks as
 `[batch, time, channels, height, width]` or omit the time axis for a single
 step. The result is `(final_features, final_state)`. Features come from the
@@ -428,12 +446,11 @@ Supplied state must match the current batch, device, and normally the
 recurrent input dtype. When autocast lowers the recurrent input precision,
 the encoder passes float16, bfloat16, or float32 state through to PyTorch
 without coercing it. Supplied state is detached before recurrence, so
-gradients do not cross calls. The encoder does not store state between calls
-or return per-step features.
+gradients do not cross calls. The compatibility entry point returns only the
+final-step features and does not store state between calls.
 
-This contract is for the native encoder. The pinned SB3 runner stays
-feedforward. The recurrent adapter, actor and replay state ownership, and
-per-step learner outputs are separate work.
+For stateful extraction, use `StatefulAtariExtractor`. Actor and replay
+chronology, episode boundaries, and burn-in are R07 work.
 
 ### Evaluate a saved checkpoint
 
