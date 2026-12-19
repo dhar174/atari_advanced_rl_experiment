@@ -167,6 +167,36 @@ publication fails after the environment may have advanced, the caller must
 re-establish observation and state alignment before retrying. The sink
 receives the complete batch and owns its publication semantics.
 
+## Recurrent target chronology
+
+The [alignment builder](../src/atari_rl/learners/targets.py) exposes the R08
+chronology contract for bounded tests. It accepts a learner-side description
+of one observation timeline, with separate masks for real observations,
+reset, burn-in, and candidate bootstrap positions. Burn-in is a prefix of
+each lane's real observations. Explicit learning indices
+are relative to that timeline. Models supply their own initial state and
+return all-head quantiles in `[batch,time,heads,actions,quantiles]` order.
+
+Both model streams see the same valid observations in time order. Each
+stream uses its own reset template. A window starting mid-segment needs a
+pre-state for each model at the first real observation. The caller owns
+verifying their provenance and supplying independent tensors. Burn-in and the
+target stream run without gradient tracking. The online learning stream
+retains gradients through its valid history after burn-in.
+
+For each learning position, the builder aligns the bootstrap outputs using
+the requested horizon. A valid candidate has a real, eligible observation
+and a continuous valid path from the learning position. A reset in that
+path cuts the candidate. Invalid bootstrap slots have index `-1`, a false
+validity bit, and zero-filled outputs. The output retains both model
+timelines, online learning quantiles, and detached bootstrap quantiles.
+Termination and truncation remain available for the R09 discount rules.
+
+The current implementation is exercised with explicit fixtures. Production
+sampling and learner update wiring depend on R07's versioned replay metadata
+and rollout-versus-replay checks. Model mode and noise configuration belong
+to the caller. R09 supplies the learning objective.
+
 ## Diagnostic choices and limitations
 
 The [fixture](../src/atari_rl/learners/diagnostic.py) builds two independent
