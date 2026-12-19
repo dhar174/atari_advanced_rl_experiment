@@ -144,6 +144,29 @@ bounded native update with an independently stepped evaluation environment.
 The stock baseline tests are short CPU comparisons. Reproduce these checks
 with `uv run --frozen pytest -q -ra tests/test_sb3_vec_env_adapter.py tests/test_sb3_service_integration.py`.
 
+## Actor-step ownership
+
+The [native collector](../src/atari_rl/actors/collector.py) takes the current
+observation batch, lane identities, and explicit recurrent state. It snapshots
+the current observation and pre-state before running one batched forward. The
+action selector consumes that forward's output. The collector steps the
+environment once and hands all lane records to the supplied replay sink in
+one call. A future sequence assembler can start each sequence from the first
+record's pre-state.
+
+The returned observations and post-state are for the live caller. Each stored
+lane record owns detached copies. Its state retains a singleton batch axis
+for both GRU tensors and LSTM pairs. The observation fields have the
+per-lane shape, with the environment's returned observation and any final
+observation in separate fields. Replay may need the final observation
+on a finished lane, while the returned observation can belong to a new
+episode.
+
+The caller owns model mode, action policy, and reset timing. If a step or
+publication fails after the environment may have advanced, the caller must
+re-establish observation and state alignment before retrying. The sink
+receives the complete batch and owns its publication semantics.
+
 ## Diagnostic choices and limitations
 
 The [fixture](../src/atari_rl/learners/diagnostic.py) builds two independent
