@@ -230,3 +230,29 @@ R07–R11 cover actor chronology, recurrent targets,
 n-step quantile learning, final optimizer and target policies, and exploration.
 See [Gate 1](../reports/04_EXPERIMENTS_AND_ACCEPTANCE.md) for the remaining
 integration evidence.
+
+
+## Native replay collection and recovery
+
+For segment-local collection, construct the learner with a
+`RecurrentReplayStore` and `RecurrentUniformSampler` and attach a
+`RecurrentActorSession` with `attach_actor_collection(actor, select_actions)`.
+Give the session the online model's forward and initial-state functions.
+`collect(n)` takes `n` vector ticks in this mode. A successful tick counts one
+decision per lane, and the collected sequence counter advances by the number
+of rows the FIFO accepted. Sampling counts real transition slots, including
+reused context and lookahead where present. Learning and burn-in positions
+have separate counters. Update readiness still uses published sequences.
+
+Each row has `T = burn_in + learning + horizon - 1` transition slots and
+`T + 1` observation slots. Boundary flushes preserve the final observation
+when available, and resets start a new segment. Padding has its own validity
+mask. The FIFO and sampler keep the row metadata and canonical pre-state.
+
+Call `drain_collection()` before checkpointing to publish short tails. The
+learner's existing checkpoint hook saves the versioned FIFO and private
+sampler RNG. Restore into an unattached learner. For more collection, attach
+a fresh environment and actor session with distinct actor IDs or a fresh
+episode namespace. Live actor carry, simulator state, and behavior RNG are
+outside this checkpoint. The earlier fixed-row collector and replay versions
+retain their original interfaces.

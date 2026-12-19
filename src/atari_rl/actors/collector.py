@@ -11,9 +11,11 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from ..models.state import State, snapshot_state, state_parts, validate_state_like
+from .boundaries import ActorBoundary
+
 if TYPE_CHECKING:
     from ..adapters.sb3_env import VectorStep
-    from ..models.memory import State
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,8 @@ class ActorLane:
     actor_id: int
     episode_id: int
     step_id: int
+    segment_id: int = 0
+    observation_reset: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,24 +54,9 @@ class ActorStep:
     autoreset_info: dict | None
 
 
-def _state_parts(state: State, lane_count: int, *, name: str) -> tuple[Tensor, ...]:
-    parts = state if isinstance(state, tuple) else (state,)
-    if isinstance(state, tuple) and len(state) != 2:
-        raise ValueError(f"{name} must be a GRU tensor or an LSTM (h, c) pair")
-    if any(not isinstance(part, Tensor) or part.ndim != 3 or 0 in part.shape
-           or part.shape[1] != lane_count for part in parts):
-        raise ValueError(f"{name} must have shape [layers, {lane_count}, hidden] in each tensor")
-    first = parts[0]
-    if any(part.shape != first.shape or part.device != first.device for part in parts[1:]):
-        raise ValueError(f"{name} LSTM tensors must share shape and device")
-    return parts
-
-
-def _copy_state(state: State, lane: slice = slice(None)) -> State:
-    if isinstance(state, tuple):
-        h, c = state
-        return h[:, lane, :].detach().clone(), c[:, lane, :].detach().clone()
-    return state[:, lane, :].detach().clone()
+    segment_id: int = 0
+    observation_reset: bool = False
+    boundary: ActorBoundary | None = None
 
 
 def _validate_step(result: VectorStep, shape: tuple[int, ...], dtype: np.dtype) -> None:
@@ -93,6 +82,17 @@ def _validate_step(result: VectorStep, shape: tuple[int, ...], dtype: np.dtype) 
         raise ValueError("step infos must be dicts")
     if any(info is not None and not isinstance(info, dict) for info in result.autoreset_infos):
         raise ValueError("step autoreset infos must be dicts or None")
+    boundaries = getattr(result, "boundaries", None)
+    if boundaries is not None:
+        if len(boundaries) != shape[0]:
+            raise ValueError("expected one boundary per actor lane")
+        for index, boundary in enumerate(boundaries):
+            if (not isinstance(boundary, ActorBoundary)
+                    or boundary.terminated != result.terminated[index]
+                    or boundary.truncated != result.truncated[index]
+                    or boundary.autoreset != (result.autoreset_infos[index] is not None)
+                    or boundary.autoreset != result.dones[index]):
+                raise ValueError(f"inconsistent step boundary for actor lane {index}")
     if any(final is not None and (not isinstance(final, np.ndarray) or final.shape != shape[1:]
                                   or final.dtype != dtype) for final in result.terminal_observations):
         raise ValueError(f"terminal observations must be None or have shape {shape[1:]} and dtype {dtype}")
@@ -127,22 +127,19 @@ def collect_step(
         raise ValueError("expected one observation per actor lane and at least one lane")
     if len({lane.actor_id for lane in lanes}) != lane_count:
         raise ValueError("actor IDs must be unique within a step")
-    pre_parts = _state_parts(state, lane_count, name="pre-state")
-    state_shape = pre_parts[0].shape
+    pre_parts = state_parts(state, batch_size=lane_count, name="pre-state")
     observation_shape, observation_dtype = observations.shape, observations.dtype
     observation_slices = tuple(np.array(observations[lane], copy=True) for lane in range(lane_count))
     lane_slices = tuple(slice(lane, lane + 1) for lane in range(lane_count))
-    pre_states = tuple(_copy_state(state, lane) for lane in lane_slices)
+    pre_states = tuple(snapshot_state(state, lane) for lane in lane_slices)
 
     with torch.no_grad():
         observation_tensor = torch.as_tensor(observations.copy(), device=pre_parts[0].device)
-        scores, post_state = forward(observation_tensor, _copy_state(state))
-        post_parts = _state_parts(post_state, lane_count, name="post-state")
-        if len(post_parts) != len(pre_parts) or post_parts[0].shape != state_shape:
-            raise ValueError("post-state must preserve the pre-state cell type and shape")
+        scores, post_state = forward(observation_tensor, snapshot_state(state))
+        validate_state_like(post_state, state, batch_size=lane_count, name="post-state")
         if not isinstance(scores, Tensor) or scores.ndim == 0 or scores.shape[0] != lane_count:
             raise ValueError("forward scores must have one leading entry per actor lane")
-        next_state = _copy_state(post_state)
+        next_state = snapshot_state(post_state)
         actions, behavior = select_actions(scores)
 
     if (not isinstance(actions, np.ndarray) or actions.shape != (lane_count,)
@@ -156,6 +153,7 @@ def collect_step(
 
     result = step_environment(actions.copy())
     _validate_step(result, observation_shape, observation_dtype)
+    boundaries = getattr(result, "boundaries", None)
     next_observations = result.observations.copy()
     records = tuple(
         ActorStep(
@@ -164,7 +162,7 @@ def collect_step(
             step_id=lane.step_id,
             observation=observation_slices[index],
             pre_state=pre_states[index],
-            post_state=_copy_state(next_state, lane_slices[index]),
+            post_state=snapshot_state(next_state, lane_slices[index]),
             action=selected_actions[index],
             behavior=behaviors[index],
             reward=float(result.rewards[index]),
@@ -174,6 +172,9 @@ def collect_step(
             terminal_observation=terminal.copy() if terminal is not None else None,
             info=deepcopy(result.infos[index]),
             autoreset_info=deepcopy(result.autoreset_infos[index]),
+            segment_id=lane.segment_id,
+            observation_reset=lane.observation_reset,
+            boundary=boundaries[index] if boundaries is not None else None,
         )
         for index, (lane, terminal) in enumerate(zip(lanes, result.terminal_observations, strict=True))
     )

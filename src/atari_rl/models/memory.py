@@ -6,7 +6,7 @@ from ..se_capacity import positive_int
 from ..vision import initialize_vision
 from .config import MemoryConfig
 
-State = Tensor | tuple[Tensor, Tensor]
+from .state import State, state_parts
 
 
 class MemoryCore(nn.Module):
@@ -50,16 +50,7 @@ class MemoryCore(nn.Module):
                     state = tuple(t.to(features.dtype) for t in state)
                 else:
                     state = state.to(features.dtype)
-        lstm = isinstance(self.rnn, nn.LSTM)
-        if lstm and (not isinstance(state, tuple) or len(state) != 2):
-            raise ValueError("LSTM state must be (h, c)")
-        shape = (self.rnn.num_layers, features.size(0), self.rnn.hidden_size)
-        for tensor in (state if lstm else (state,)):
-            if not isinstance(tensor, Tensor) or tensor.shape != shape:
-                raise ValueError(f"expected state tensor with shape {shape}")
-            dtype_ok = tensor.dtype == features.dtype or (
-                autocast and tensor.dtype in (torch.float32, torch.float16, torch.bfloat16)
-            )
-            if tensor.device != features.device or not dtype_ok:
-                raise ValueError(f"expected state on {features.device} with dtype {features.dtype}")
+        dtypes = (torch.float32, torch.float16, torch.bfloat16) if autocast else (features.dtype,)
+        state_parts(state, shape=(self.rnn.num_layers, features.size(0), self.rnn.hidden_size),
+                    lstm=isinstance(self.rnn, nn.LSTM), device=features.device, dtypes=dtypes)
         return self.rnn(features, state)
