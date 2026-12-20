@@ -40,16 +40,30 @@ def state_parts(
     return parts
 
 
-def validate_state_like(state: State, template: State, *, batch_size: int, name: str = "state") -> None:
+def validate_state_like(
+    state: State, template: State, *, batch_size: int, name: str = "state", allow_autocast: bool = True,
+) -> None:
+    """Allow FP32 and the active autocast dtype to exchange carry on the same device."""
     parts = state_parts(template, name="reference state")
-    layers, _, hidden = parts[0].shape
+    reference = parts[0]
+    layers, _, hidden = reference.shape
+    device_type = reference.device.type
+    dtypes = (reference.dtype,)
+    if (allow_autocast and torch.amp.autocast_mode.is_autocast_available(device_type)
+            and torch.is_autocast_enabled(device_type)):
+        autocast_dtypes = (torch.float32, torch.get_autocast_dtype(device_type))
+        if reference.dtype in autocast_dtypes:
+            dtypes = autocast_dtypes
     state_parts(state, name=name, shape=(layers, batch_size, hidden),
-                lstm=len(parts) == 2, device=parts[0].device, dtypes=(parts[0].dtype,))
+                lstm=len(parts) == 2, device=reference.device, dtypes=dtypes)
 
 
-def snapshot_state(state: State, lane: slice = slice(None), *, cpu: bool = False) -> State:
+def snapshot_state(
+    state: State, lane: slice = slice(None), *, cpu: bool = False, dtype: torch.dtype | None = None,
+) -> State:
     """Copy the selected lane axis without retaining gradients or backing storage."""
-    parts = tuple(part[:, lane, :].detach().to(device="cpu" if cpu else part.device, copy=True)
+    parts = tuple(part[:, lane, :].detach().to(device="cpu" if cpu else part.device,
+                                               dtype=dtype or part.dtype, copy=True)
                   for part in state_parts(state))
     return (parts[0], parts[1]) if len(parts) == 2 else parts[0]
 
@@ -59,6 +73,6 @@ def merge_lanes(states: Sequence[State]) -> State:
     if not states:
         raise ValueError("expected at least one lane state")
     for state in states:
-        validate_state_like(state, states[0], batch_size=1, name="lane state")
+        validate_state_like(state, states[0], batch_size=1, name="lane state", allow_autocast=False)
     merged = tuple(torch.cat(parts, dim=1) for parts in zip(*(state_parts(s) for s in states), strict=True))
     return (merged[0], merged[1]) if len(merged) == 2 else merged[0]

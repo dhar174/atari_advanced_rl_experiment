@@ -104,11 +104,13 @@ class RecurrentActorSession:
             if resets:
                 with torch.no_grad():
                     initial = self._initial_state(len(self._lanes))
-                validate_state_like(initial, state, batch_size=len(self._lanes), name="reset state")
+                carry = records[0].post_state
+                validate_state_like(initial, carry, batch_size=len(self._lanes), name="reset state")
+                carry_dtype = state_parts(carry)[0].dtype
                 reset_indices = set(resets)
                 reset_state = merge_lanes(tuple(
-                    snapshot_state(initial if index in reset_indices else record.post_state,
-                                   slice(index, index + 1) if index in reset_indices else slice(None))
+                    snapshot_state(initial, slice(index, index + 1), dtype=carry_dtype)
+                    if index in reset_indices else record.post_state
                     for index, record in enumerate(records)
                 ))
             append_steps(records)
