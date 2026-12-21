@@ -29,6 +29,7 @@ jobs:
               tests/test_actor_collector.py
               tests/test_recurrent_actor_session.py tests/test_native_env_boundaries.py
               tests/test_recurrent_alignment.py
+              tests/test_recurrent_readout.py tests/test_rollout_replay_parity.py
               tests/test_native_replay.py
               tests/test_recurrent_replay_row.py tests/test_replay_windows.py
               tests/test_recurrent_replay_store.py tests/test_recurrent_replay_learner.py

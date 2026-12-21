@@ -192,10 +192,10 @@ validity bit, and zero-filled outputs. The output retains both model
 timelines, online learning quantiles, and detached bootstrap quantiles.
 Termination and truncation remain available for the R09 discount rules.
 
-The current implementation is exercised with explicit fixtures. Production
-sampling and learner update wiring depend on R07's versioned replay metadata
-and rollout-versus-replay checks. Model mode and noise configuration belong
-to the caller. R09 supplies the learning objective.
+The chronology builder shares its observation traversal with the native replay
+readout. Paired online and target update wiring remains under R08. Model mode
+and noise configuration belong to the caller. R09 supplies the learning
+objective.
 
 ## Diagnostic choices and limitations
 
@@ -256,3 +256,24 @@ a fresh environment and actor session with distinct actor IDs or a fresh
 episode namespace. Live actor carry, simulator state, and behavior RNG are
 outside this checkpoint. The earlier fixed-row collector and replay versions
 retain their original interfaces.
+
+
+## Masked recurrent readout
+
+Use `readout_replay(model, batch, seed=...)` for a sampled native timeline.
+The readout returns per-observation features or predictions, one final valid
+output per row, and the final recurrent state. Reset applies before the marked
+observation. Padded slots leave carry unchanged. Burn-in advances carry
+without building a gradient path into learning positions. The caller selects
+learning positions from the replay mask and can address lookahead observations
+independently. Final readout uses the same forward pass as the sequence outputs.
+`ChronologyBatch.from_replay(batch)` maps learning slots to timeline indices
+and carries forward endpoint availability and boundary flags. Bellman
+bootstrap decisions belong to the target policy.
+
+A mid-segment window needs an explicit pre-state for its first valid
+observation. The saved actor pre-state is suitable for the frozen-online
+parity check. Paired learner unroll still needs an independent state for each
+model, or a reset-anchored prefix. The CPU parity tests freeze model behavior
+and compare per-observation state and output through actor collection, window
+assembly, FIFO sampling, and replay readout.
