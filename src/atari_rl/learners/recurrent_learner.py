@@ -8,8 +8,12 @@ from typing import Generic, Literal, TypeVar
 import torch
 from torch import Tensor, nn
 
+from ..actors.session import ActionSelector, RecurrentActorSession
 from ..counters import sequence_positions
+from ..recurrent_replay import RecurrentReplayRow
+from ..recurrent_replay_store import RecurrentReplayBatch, RecurrentReplayStore
 from ..replay import Batch, Replay, Sampler
+from ..replay_windows import ReplayWindowAssembler
 
 
 Item = TypeVar("Item")
@@ -98,23 +102,39 @@ def _check_adam_step(optimizer: torch.optim.Adam) -> None:
                 raise ValueError("unsafe Adam effective gradient magnitude")
 
 
+@dataclass(frozen=True)
+class _ActorCollection:
+    actor: RecurrentActorSession
+    select_actions: ActionSelector
+    windows: ReplayWindowAssembler
+
+
 class RecurrentLearner(Generic[Item, Sample]):
-    """Collector receives a zero-based sequence number and returns (item, decisions).
+    """Collect fixed rows or opt into lane-based collection with a native FIFO.
+
+    The fixed-row collector receives a zero-based sequence number and returns
+    (item, decisions). Native collection counts accepted ticks independently
+    of the number of padded replay rows they publish.
 
     Evaluation receives only the inference model and a fixed work budget.
     Target and loss functions receive their respective model and the same batch.
     """
 
+    _actor_collection: _ActorCollection | None = None
+
     def __init__(
         self, *, model_spec: Mapping, config: Mapping, online: nn.Module, target: nn.Module,
         optimizer: torch.optim.Optimizer, replay: Replay[Item], sampler: Sampler[Item, Sample],
-        batch_size: int, schedule: Schedule, collector: Callable[[nn.Module, int], tuple[Item, int]],
+        batch_size: int, schedule: Schedule,
+        collector: Callable[[nn.Module, int], tuple[Item, int]] | None = None,
         evaluator: Callable[[nn.Module, int], float], targets: Callable[[nn.Module, Sample], Tensor],
         loss: Callable[[nn.Module, Sample, Tensor], Tensor],
         metrics: Callable[[str, dict[str, float]], None] | None = None,
         gradient_policy: Literal["dense", "active"] = "active",
     ):
         _check_ownership(online, target, optimizer)
+        if isinstance(replay, RecurrentReplayStore) != (collector is None):
+            raise ValueError("use actor collection with native recurrent replay, or supply a fixed-row collector")
         for name, value in (("batch_size", batch_size), ("learning_starts", schedule.learning_starts),
                             ("update_interval", schedule.update_interval)):
             if type(value) is not int or value < 1:
@@ -129,13 +149,63 @@ class RecurrentLearner(Generic[Item, Sample]):
         self.collector, self.evaluator = collector, evaluator
         self.targets, self.loss, self.metrics = targets, loss, metrics
 
+    def attach_actor_collection(self, actor: RecurrentActorSession, select_actions: ActionSelector) -> None:
+        """Attach a fresh actor session using identities for this environment session.
+
+        After restore, use a fresh environment and actor identities or episode
+        namespace. Replay and sampler restore separately from live actor carry.
+        """
+        if not isinstance(self.replay, RecurrentReplayStore):
+            raise ValueError("actor collection requires a native recurrent FIFO")
+        if self._actor_collection is not None:
+            raise RuntimeError("an actor collection is already attached")
+        self._actor_collection = _ActorCollection(
+            actor, select_actions,
+            ReplayWindowAssembler(self.replay.spec.window, actor.actor_ids,
+                                  first_sequence_id=self.counters.collected_sequences),
+        )
+
+    def _publish_actor_rows(self, rows: tuple[RecurrentReplayRow, ...], decisions: int) -> None:
+        if rows:
+            replay = self.replay
+            if not isinstance(replay, RecurrentReplayStore):
+                raise RuntimeError("actor collection requires a native recurrent FIFO")
+            replay.append_many(rows)
+        self.counters.collected_sequences += len(rows)
+        self.counters.real_agent_decisions += decisions
+
+    def drain_collection(self) -> int:
+        """Publish pending native rows without counting additional decisions."""
+        collection = self._actor_collection
+        if collection is None:
+            raise RuntimeError("attach native actor collection before draining")
+        return len(collection.windows.drain(publish=lambda rows: self._publish_actor_rows(rows, 0)))
+
+    def _collect_actor_tick(self) -> int:
+        collection = self._actor_collection
+        if collection is None:
+            raise RuntimeError("attach native actor collection before collecting")
+
+        def publish(records):
+            collection.windows.append_tick(records, publish=lambda rows: self._publish_actor_rows(rows, len(records)))
+
+        collection.actor.collect(collection.select_actions, publish)
+        return len(collection.actor.actor_ids)
+
     def collect(self, sequences: int = 1) -> int:
-        """Insert whole sequences and return the number of decisions collected."""
+        """Run collection and return accepted decisions.
+
+        The count requests rows for the fixed collector or vector ticks for
+        an attached native actor. A tick can publish zero or multiple rows.
+        """
         if type(sequences) is not int or sequences < 1:
             raise ValueError("sequences must be a positive integer")
         decisions = 0
         with _mode(self.online, False), torch.no_grad():
             for _ in range(sequences):
+                if self.collector is None:
+                    decisions += self._collect_actor_tick()
+                    continue
                 item, count = self.collector(self.online, self.counters.collected_sequences)
                 if type(count) is not int or count < 1:
                     raise ValueError("collector returned an invalid decision count")
@@ -164,7 +234,9 @@ class RecurrentLearner(Generic[Item, Sample]):
             raise RuntimeError("replay or update schedule is not ready")
         batch = self.sampler.sample(self.replay, self.batch_size)
         valid, burn = self._validate(batch)
-        self.counters.sampled_transitions += batch.learning_mask.numel()
+        transitions = (int(batch.transition_valid.sum()) if isinstance(batch, RecurrentReplayBatch)
+                       else batch.learning_mask.numel())
+        self.counters.sampled_transitions += transitions
         self.counters.sampled_valid_learning_positions += valid
         self.counters.burn_in_positions += burn
         return batch
@@ -218,10 +290,17 @@ class RecurrentLearner(Generic[Item, Sample]):
     def state_dict(self) -> dict:
         """Snapshot owned state for a checkpoint adapter at a lifecycle boundary."""
         from .state import snapshot
+        if self._actor_collection is not None and self._actor_collection.windows.has_pending_learning:
+            raise RuntimeError("drain native actor collection before checkpointing")
+        if isinstance(self.replay, RecurrentReplayStore):
+            self.replay.validate_history(self.counters)
         return snapshot(self)
 
     @classmethod
     def load_state_dict(cls, state: dict, *, build: Callable[[], "RecurrentLearner"]) -> "RecurrentLearner":
         """Return a newly built learner. The supplied factory must create fresh components."""
         from .state import restore
-        return restore(build(), state)
+        learner = build()
+        if learner._actor_collection is not None:
+            raise ValueError("attach a fresh native actor collection after checkpoint restore")
+        return restore(learner, state)

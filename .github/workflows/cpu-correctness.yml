@@ -27,8 +27,11 @@ jobs:
             targets: >-
               tests/test_recurrent_learner.py tests/test_recurrent_learner_state.py
               tests/test_actor_collector.py
+              tests/test_recurrent_actor_session.py tests/test_native_env_boundaries.py
               tests/test_recurrent_alignment.py
               tests/test_native_replay.py
+              tests/test_recurrent_replay_row.py tests/test_replay_windows.py
+              tests/test_recurrent_replay_store.py tests/test_recurrent_replay_learner.py
               tests/test_sb3_vec_env_adapter.py tests/test_sb3_service_integration.py
               tests/test_advanced_model.py tests/test_advanced_value.py
               tests/test_advanced_model_integration.py
