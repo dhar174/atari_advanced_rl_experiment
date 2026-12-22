@@ -6,10 +6,10 @@ from typing import Protocol, TYPE_CHECKING, TypeVar
 import torch
 from torch import Tensor
 
-from .counters import sequence_positions
+from ..counters import sequence_positions
 
 if TYPE_CHECKING:
-    from .learners.recurrent_learner import Counters
+    from ..learners.recurrent_learner import Counters
 
 
 class Stateful(Protocol):
