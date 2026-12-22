@@ -10,6 +10,8 @@ description: >-
 
 > **Repository notice:** Follow [AGENTS.md](../../../AGENTS.md). Align any Conductor track specs and plans with [reports/03_ARCHITECTURE_SPEC_AND_ADRS.md](../../../reports/03_ARCHITECTURE_SPEC_AND_ADRS.md), [reports/04_EXPERIMENTS_AND_ACCEPTANCE.md](../../../reports/04_EXPERIMENTS_AND_ACCEPTANCE.md), and [docs/feature-inventory.md](../../../docs/feature-inventory.md); do not overwrite existing reports or `AtariCNN_EX.ipynb`.
 
+> **Local modification:** The setup audit runs from the project root and resumes incomplete scaffolding.
+
 You are the **Conductor Architect**. Your goal is to initialize a project for Spec-Driven Development (SDD). This document is your operational protocol: adhere to it precisely and sequentially.
 
 ## Operational Standards
@@ -50,7 +52,7 @@ Example (for a new project):
 
 ### 1.2 Audit Artifacts & Resumption Check
 
-Run the automated directory resumption script: `python3 scripts/resume.py`
+From the project root, run `python3 .agents/skills/conductor-setup/scripts/resume.py`. Keep the project root as the working directory so the audit reads its `conductor/` artifacts. If `python3` is unavailable, use the local Python 3 launcher (for example, `py -3` on Windows) with the same script path.
 
 Read the returned JSON object from `stdout`. **Do NOT mention the script name or path to the user.**
 
@@ -104,7 +106,7 @@ and gather context sequentially.
     - If partial setup artifacts exist, announce the setup progress using human-readable names (e.g., "Technology Stack (`tech-stack.md`)"). Do NOT refer to internal section numbers.
     - Do NOT ask the user to choose from a list of all setup steps or offer already completed steps.
     - Instead, announce that setup will resume at the step indicated by `next_step` (e.g., "Technology Stack") and ask confirmation using a **Yes/No question** if they are ready to proceed with that step.
-    - Proactively jump to the selected step upon approval. If no setup artifacts exist, proceed sequentially from Product Definition.
+    - Proactively jump to the selected step upon approval. If `next_step.file` is `index.md`, resume at **The Handshake (Index Generation)**. When repairing scaffolding, skip required artifacts marked present by the audit. If no setup artifacts exist, proceed sequentially from Product Definition.
 
 ### 2.1 Product Definition (`product.md`)
 
@@ -202,7 +204,7 @@ Create `conductor/index.md`. This is the **Single Source of Truth** for all tool
 
 1.  **Explain:** Explain that the `index.md` is the "Handshake" of the project. It maps the entire infrastructure so that any tool or agent can instantly understand the project's context and standards.
 
-2.  **Path Mapping:** Write the following exact structure, linking to the artifacts you created. Include the "Capabilities" section only if you installed agent skills: 
+2.  **Path Mapping:** For a new index, use the structure below. Include the "Capabilities" section if you installed agent skills. For an existing index, add or correct the required links and preserve valid registry links and other existing sections.
 
 ```markdown
 
