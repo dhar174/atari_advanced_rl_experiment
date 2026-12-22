@@ -152,8 +152,12 @@ class RecurrentLearner(Generic[Item, Sample]):
     def attach_actor_collection(self, actor: RecurrentActorSession, select_actions: ActionSelector) -> None:
         """Attach a fresh actor session using identities for this environment session.
 
-        After restore, use a fresh environment and actor identities or episode
-        namespace. Replay and sampler restore separately from live actor carry.
+        After restore, replay and sampler restore separately from live actor
+        carry (and for ``RecurrentReplayStore``, unflushed
+        ``ReplayWindowAssembler`` tails are not captured in ``state_dict()``).
+        For ``FrameReplayStore``, attaching an ``actor_id`` already recorded in
+        the restored lane table is rejected so post-restore collection cannot
+        silently collide with historical lane cursors.
         """
         if not isinstance(self.replay, (RecurrentReplayStore, FrameReplayStore)):
             raise ValueError("actor collection requires a native recurrent FIFO or frame-addressed replay")
@@ -166,6 +170,13 @@ class RecurrentLearner(Generic[Item, Sample]):
                 first_sequence_id=self.counters.collected_sequences,
             )
         else:
+            with self.replay.store.lock:
+                existing = sorted(set(actor.actor_ids) & set(self.replay._lanes.keys()))
+            if existing:
+                raise ValueError(
+                    f"actor_ids already present in FrameReplayStore lane history: {existing}; "
+                    "attach a fresh actor_id namespace after restore"
+                )
             windows = None
         self._actor_collection = _ActorCollection(actor, select_actions, windows)
 

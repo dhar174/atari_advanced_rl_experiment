@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import subprocess
 import sys
@@ -25,6 +25,7 @@ from atari_rl.learners.readout import readout_replay
 from atari_rl.learners.recurrent_learner import Schedule
 from atari_rl.models.config import MemoryConfig
 from atari_rl.models.memory import MemoryCore
+from atari_rl.models.state import state_parts
 from atari_rl.recurrent_replay import ReplayWindow
 from atari_rl.recurrent_replay_store import (
     RecurrentReplaySpec,
@@ -37,7 +38,6 @@ from atari_rl.replay import (
     FrameReplayStore,
     FrameStoreSpec,
     FrameUniformSampler,
-    StaleReferenceError,
     estimate_frame_store_bytes,
     estimate_materialized_sequence_bytes,
 )
@@ -115,7 +115,7 @@ def _step(
     )
 
 
-def test_metadata_provenance_roundtrip_and_off_by_one_negative_fixture() -> None:
+def test_metadata_provenance_roundtrip_and_alignment_negative_fixtures() -> None:
     # Test F: every provenance field stays aligned with its exact transition.
     spec = FrameReplaySpec(
         capacity_frames=24, frame_shape=(4, 4), actions=6,
@@ -148,7 +148,8 @@ def test_metadata_provenance_roundtrip_and_off_by_one_negative_fixture() -> None
     assert meta.start_step_id == 100
     assert int(batch.sample_ids[0]) == ref.sequence_id
     assert int(batch.pre_state_policy_versions[0]) == 200
-    assert int(batch.behavior_noise_refs[0]) == 301
+    assert batch.behavior_noise_refs.shape == (1, 5)
+    assert batch.behavior_noise_refs[0].tolist() == [300, 301, 302, 303, 304]
     assert batch.actions[0].tolist() == [0, 1, 2, 3, 4]
     assert batch.rewards[0].tolist() == [100.0, 101.0, 102.0, 103.0, 104.0]
     assert [b.source for b in meta.behavior] == [f"policy_{t}" for t in range(5)]
@@ -161,9 +162,60 @@ def test_metadata_provenance_roundtrip_and_off_by_one_negative_fixture() -> None
         [False, False, False, True],
     ]
 
-    # Negative fixture: shifting rewards by 1 relative to actions breaks transition alignment invariant.
-    shifted_rewards = batch.rewards[0].tolist()[1:] + [0.0]
-    assert shifted_rewards != [100.0 + int(a) for a in batch.actions[0].tolist()]
+    # Verify state_policy_version tracks the policy version that produced pre_state,
+    # NOT the current transition's behavior policy_version.
+    no_burn = FrameReplayStore(FrameReplaySpec(
+        capacity_frames=16, frame_shape=(4, 4), actions=4,
+        window=ReplayWindow(burn_in=0, learning=2, horizon=1),
+        stack_size=1, cell="LSTM", layers=1, hidden=4,
+    ))
+    for t in range(4):
+        no_burn.append_tick((_step(
+            actor_id=1, episode_id=0, segment_id=0, step_id=t,
+            obs=_frame(t), next_obs=_frame(t + 1),
+            observation_reset=(t == 0), policy_version=200 + t,
+            state_val=float(t),
+        ),))
+    ref_t1 = no_burn.index.get_plan_for_slot(1).to_ref()  # type: ignore[union-attr]
+    b_t1 = no_burn.materializer.materialize([ref_t1])
+    assert int(b_t1.pre_state_policy_versions[0]) == 200  # produced by step 0's post_state
+    assert b_t1.sequences[0].behavior[0].policy_version == 201
+
+    # Real negative fixtures: corrupted mask fails batch.validate(), cross-episode stack
+    # and autoreset-as-terminal_obs fail verify_stack_parity=True.
+    bad_lmask = batch.learning_mask.clone()
+    bad_lmask[0, 0] = True
+    with pytest.raises(ValueError, match="invalid burn-in, learning or lookahead mask"):
+        replace(batch, learning_mask=bad_lmask).validate()
+
+    parity_rep = FrameReplayStore(FrameReplaySpec(
+        capacity_frames=16, frame_shape=(4, 4), actions=2,
+        window=ReplayWindow(burn_in=0, learning=1, horizon=1),
+        stack_size=2, stack_pad_mode="zero", stack_boundary="segment",
+    ))
+    parity_rep.append_tick((_step(
+        actor_id=0, episode_id=0, segment_id=0, step_id=0,
+        obs=np.stack([_frame(0), _frame(10)]),
+        next_obs=np.stack([_frame(10), _frame(11)]),
+        observation_reset=True,
+    ),), verify_stack_parity=True)
+    # Cross-episode observation carrying previous episode frame 10 must be rejected.
+    with pytest.raises(ValueError, match="reconstructed frame stack disagrees"):
+        parity_rep.append_tick((_step(
+            actor_id=0, episode_id=1, segment_id=1, step_id=1,
+            obs=np.stack([_frame(10), _frame(20)]),
+            next_obs=np.stack([_frame(20), _frame(21)]),
+            observation_reset=True,
+        ),), verify_stack_parity=True)
+    # Autoreset observation substituted as terminal_obs must be rejected.
+    with pytest.raises(ValueError, match="reconstructed terminal frame stack disagrees"):
+        parity_rep.append_tick((_step(
+            actor_id=0, episode_id=0, segment_id=0, step_id=1,
+            obs=np.stack([_frame(10), _frame(11)]),
+            next_obs=np.stack([_frame(0), _frame(99)]),
+            terminal_obs=np.stack([_frame(0), _frame(99)]),
+            observation_reset=False, boundary=_boundary(terminated=True),
+        ),), verify_stack_parity=True)
 
     # Verify life_lost boundary stays distinct from terminated/truncated.
     ref_last = replay.index.get_plan_for_slot(5).to_ref()  # type: ignore[union-attr]
@@ -186,29 +238,55 @@ def test_exact_capacity_accounting_reference_math_and_resources_integration() ->
     assert abs(bytes_1m / (1024 ** 3) - 6.571) < 0.005
     assert abs(bytes_mat_200k / (1024 ** 3) - 636.11) < 0.02
 
-    # Negative fixture: ambiguous/wrong capacity unit is rejected.
+    # Negative fixture: ambiguous/wrong capacity unit is rejected on both spec types.
     with pytest.raises(ValueError, match="capacity_unit"):
         FrameStoreSpec(capacity_frames=16, frame_shape=(8, 8), actions=4, capacity_unit="sequences")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="capacity_unit"):
+        FrameReplaySpec(
+            capacity_frames=16, frame_shape=(8, 8), actions=4,
+            window=ReplayWindow(burn_in=0, learning=1, horizon=1),
+            capacity_unit="sequences",  # type: ignore[arg-type]
+        )
 
-    # Changing (b, u, n) must NOT multiply permanent raw_frame_bytes.
+    # Changing (b, u, n) changes valid_sequence_starts without changing raw_frame_bytes.
     short_replay = FrameReplayStore(FrameReplaySpec(
         capacity_frames=64, frame_shape=(8, 8), actions=4,
         window=ReplayWindow(burn_in=0, learning=1, horizon=1), stack_size=4,
-        cell="LSTM", layers=1, hidden=4,
+        cell="LSTM", layers=1, hidden=4, boundary_policy="exclude_incomplete",
+        default_batch_size=2,
     ))
     long_replay = FrameReplayStore(FrameReplaySpec(
         capacity_frames=64, frame_shape=(8, 8), actions=4,
         window=ReplayWindow(burn_in=4, learning=8, horizon=3), stack_size=4,
-        cell="LSTM", layers=1, hidden=4,
+        cell="LSTM", layers=1, hidden=4, boundary_policy="exclude_incomplete",
+        default_batch_size=2,
     ))
+    for t in range(18):
+        is_last = t == 17
+        step = _step(
+            step_id=t, obs=_frame(t, shape=(8, 8)), next_obs=_frame(t + 1, shape=(8, 8)),
+            terminal_obs=_frame(t + 1, shape=(8, 8)) if is_last else None,
+            observation_reset=(t == 0), boundary=_boundary(terminated=is_last),
+        )
+        short_replay.append_tick((step,))
+        long_replay.append_tick((step,))
+
+    # Materialize one batch so staging pool is populated and verified separately from durable bytes.
+    _ = FrameUniformSampler(seed=3).sample(short_replay, 2)
     short_rep = short_replay.memory_report()
     long_rep = long_replay.memory_report()
+    assert short_rep.valid_sequence_starts > long_rep.valid_sequence_starts > 0
     assert short_rep.raw_frame_bytes == long_rep.raw_frame_bytes == 64 * 8 * 8
+    assert short_rep.transition_metadata_bytes == 64 * 127  # 11 bool + 4 int32 + 12 int64 + 1 float32
+    assert short_rep.index_bytes == 64 * 40  # 2 int32 + 4 int64
+    assert short_rep.bootstrap_behavior_metadata_bytes == 64 * 22  # int16 + int32 + 2 int64
+    assert short_rep.recurrent_state_bytes == 64 * 13 + 64 * 1 * 4 * 4 * 2  # meta + LSTM (h, c) fp32
+    assert short_rep.staging_pool_bytes == 2 * 2 * 4 * 8 * 8  # [B=2, O=2, C=4, H=8, W=8] uint8
+    assert short_rep.staging_inflight_batches == 0
     assert short_rep.capacity_unit == CAPACITY_UNIT
     assert short_rep.priority_bytes == 0
     assert short_rep.feature_cache_bytes == 0
 
-    # Verify independent backing sum matches total_replay_bytes.
     assert short_rep.total_replay_bytes == (
         short_rep.raw_frame_bytes
         + short_rep.transition_metadata_bytes
@@ -218,7 +296,7 @@ def test_exact_capacity_accounting_reference_math_and_resources_integration() ->
         + short_rep.priority_bytes
     )
 
-    # Verify resources.replay_storage consumes FrameReplayStore cleanly.
+    # Verify resources.replay_storage consumes FrameReplayStore cleanly and preserves pin_memory_requested.
     res = replay_storage(long_replay)
     assert res["status"] == "measured"
     assert res["unit"] == "unique_frames"
@@ -226,8 +304,17 @@ def test_exact_capacity_accounting_reference_math_and_resources_integration() ->
     assert res["observation_layout"] == "frame_addressed_uint8_ring"
     assert res["observation_bytes"] == 64 * 8 * 8
     assert res["total_bytes"] == long_rep.total_replay_bytes
-    assert res["sequence_starts"] == 0
+    assert res["sequence_starts"] == long_rep.valid_sequence_starts
     assert res["feature_cache_bytes"] == 0
+    assert "pin_memory_requested" in res
+    assert res["pin_memory_requested"] == long_rep.pin_memory_requested
+
+    # Verify resources.replay_storage preserves custom mappings even when status != "measured".
+    class _PartialReporter:
+        def storage_report(self):
+            return {"status": "partial", "reason": "custom_probe"}
+
+    assert replay_storage(_PartialReporter()) == {"status": "partial", "reason": "custom_probe"}
 
 
 def test_bounded_staging_under_repeated_sampling_and_wraparound() -> None:
@@ -295,18 +382,27 @@ def test_fresh_process_checkpoint_roundtrip_and_deterministic_continuation(tmp_p
         )
     # Advance sampler RNG before saving so continuation checks restored generator state.
     _ = sampler.sample(replay, 2)
+    saved_replay_sd = replay.state_dict()
     ckpt_path = tmp_path / "r12_replay_ckpt.pt"
     torch.save({
         "spec": asdict(spec),
-        "replay": replay.state_dict(),
+        "replay": saved_replay_sd,
         "sampler": sampler.state_dict(),
     }, ckpt_path)
+
+    # Confirm restoring onto a live store bumps epoch (preventing cross-restore race aliasing).
+    epoch_before = replay.store.epoch
+    replay.load_state_dict(deepcopy(saved_replay_sd))
+    assert replay.store.epoch > epoch_before
 
     control_batch = sampler.sample(replay, 2)
     expected_report = replay.memory_report().to_dict()
 
     code = f"""
+import numpy as np
 import torch
+from atari_rl.actors.boundaries import ActorBoundary
+from atari_rl.actors.collector import ActorStep
 from atari_rl.recurrent_replay import ReplayWindow
 from atari_rl.replay import FrameReplaySpec, FrameReplayStore, FrameUniformSampler
 
@@ -318,38 +414,127 @@ replay.load_state_dict(payload["replay"])
 sampler = FrameUniformSampler(seed=0)
 sampler.load_state_dict(payload["sampler"])
 batch = sampler.sample(replay, 2)
+restored_sd = replay.state_dict()
+
+# Append a post-restore tick using a fresh actor_id.
+b = ActorBoundary(terminated=False, truncated=False, life_lost=False, segment_end=False, autoreset=False, episode_reset=False)
+step = ActorStep(
+    actor_id=99, episode_id=99, step_id=0, segment_id=99, observation_reset=True,
+    observation=np.full((4, 4), 77, dtype=np.uint8),
+    pre_state=(torch.zeros((1, 1, 3)), torch.zeros((1, 1, 3))),
+    post_state=(torch.ones((1, 1, 3)), -torch.ones((1, 1, 3))),
+    action=1, behavior={{"source": "post", "head": 0, "policy_version": 99, "noise_ref": 999}},
+    reward=2.5, terminated=False, truncated=False,
+    next_observation=np.full((4, 4), 78, dtype=np.uint8),
+    terminal_observation=None, info={{}}, autoreset_info=None, boundary=b,
+)
+inserted_before = replay.store.total_inserted
+replay.append_tick((step,), bootstrap_masks=np.array([[True, False]], dtype=bool))
+
 torch.save({{
-    "report": replay.memory_report().to_dict(),
+    "restored_sd": restored_sd,
     "ids": batch.sample_ids,
     "obs": batch.observations,
     "actions": batch.actions,
     "rewards": batch.rewards,
     "state_h": batch.pre_state[0],
+    "state_c": batch.pre_state[1],
+    "obs_valid": batch.observation_valid,
+    "burn_in": batch.burn_in,
+    "learning_mask": batch.learning_mask,
+    "lookahead_valid": batch.lookahead_valid,
+    "reset": batch.reset,
+    "segment_end": batch.segment_end,
+    "autoreset": batch.autoreset,
+    "episode_reset": batch.episode_reset,
     "bmask": batch.bootstrap_mask,
     "noise": batch.behavior_noise_refs,
     "sver": batch.pre_state_policy_versions,
+    "behavior": [[(x.source, x.head, x.policy_version) for x in s.behavior] for s in batch.sequences],
+    "inserted_delta": replay.store.total_inserted - inserted_before,
 }}, {str(tmp_path / "restored_out.pt")!r})
 """
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"subprocess failed:\n{proc.stderr}"
 
     restored = torch.load(tmp_path / "restored_out.pt", weights_only=False)
-    assert restored["report"] == expected_report
+    def _assert_tree_equal(a: object, b: object, path: str) -> None:
+        if isinstance(a, np.ndarray):
+            assert isinstance(b, np.ndarray) and np.array_equal(a, b), f"array mismatch: {path}"
+        elif isinstance(a, torch.Tensor):
+            assert isinstance(b, torch.Tensor) and torch.equal(a, b), f"tensor mismatch: {path}"
+        elif isinstance(a, dict):
+            assert isinstance(b, dict) and a.keys() == b.keys(), f"dict keys mismatch: {path}"
+            for k in a:
+                _assert_tree_equal(a[k], b[k], f"{path}.{k}")
+        elif isinstance(a, list):
+            assert isinstance(b, list) and len(a) == len(b), f"list mismatch: {path}"
+            for idx_item, (xa, xb) in enumerate(zip(a, b, strict=True)):
+                _assert_tree_equal(xa, xb, f"{path}[{idx_item}]")
+        else:
+            assert a == b, f"value mismatch at {path}: {a!r} != {b!r}"
+
+    # Full store, index, and lane state_dict equality (frames, frame_ids, generations, links, plans, state_h/c).
+    rsd = restored["restored_sd"]
+    _assert_tree_equal(rsd["store"], saved_replay_sd["store"], "store")
+    _assert_tree_equal(rsd["index"], saved_replay_sd["index"], "index")
+    _assert_tree_equal(rsd["lanes"], saved_replay_sd["lanes"], "lanes")
     assert torch.equal(restored["ids"], control_batch.sample_ids)
     assert torch.equal(restored["obs"], control_batch.observations)
     assert torch.equal(restored["actions"], control_batch.actions)
     assert torch.equal(restored["rewards"], control_batch.rewards)
     assert torch.equal(restored["state_h"], control_batch.pre_state[0])
+    assert torch.equal(restored["state_c"], control_batch.pre_state[1])
+    for attr in (
+        "obs_valid", "burn_in", "learning_mask", "lookahead_valid",
+        "reset", "segment_end", "autoreset", "episode_reset",
+    ):
+        ctrl_attr = "observation_valid" if attr == "obs_valid" else attr
+        assert torch.equal(restored[attr], getattr(control_batch, ctrl_attr)), f"mask mismatch: {attr}"
     assert torch.equal(restored["bmask"], control_batch.bootstrap_mask)
     assert torch.equal(restored["noise"], control_batch.behavior_noise_refs)
     assert torch.equal(restored["sver"], control_batch.pre_state_policy_versions)
+    assert restored["behavior"] == [
+        [(x.source, x.head, x.policy_version) for x in s.behavior] for s in control_batch.sequences
+    ]
+    assert restored["inserted_delta"] == 2  # obs frame + open frontier next_obs frame
+    assert expected_report["evicted_frames"] > 0
 
-    # Tampered index valid set must fail loudly.
-    bad = deepcopy(replay.state_dict())
+    # Stride > 1 state_free_list and pool occupancy roundtrip cleanly.
+    s2_spec = FrameReplaySpec(
+        capacity_frames=10, frame_shape=(4, 4), actions=2,
+        window=ReplayWindow(burn_in=0, learning=1, horizon=1),
+        stack_size=1, cell="LSTM", layers=1, hidden=2, state_snapshot_stride=2,
+    )
+    s2 = FrameReplayStore(s2_spec)
+    for t in range(13):
+        s2.append_tick((_step(
+            episode_id=0, segment_id=0, step_id=t,
+            obs=_frame(t), next_obs=_frame(t + 1),
+            observation_reset=(t == 0), state_val=float(t), hidden=2,
+        ),))
+    s2_sd = s2.state_dict()
+    s2_restored = FrameReplayStore(s2_spec)
+    s2_restored.load_state_dict(deepcopy(s2_sd))
+    assert s2_restored.store.state_pool_used == s2.store.state_pool_used
+    assert s2_restored.state_dict()["store"]["state"]["state_free_list"] == s2_sd["store"]["state"]["state_free_list"]
+    assert s2_restored.valid_start_count == s2.valid_start_count
+
+    # Tampered index, frames dtype, and missing lane cursor field must fail loudly.
+    bad = deepcopy(saved_replay_sd)
     bad["index"]["plans"] = []
-    fresh = FrameReplayStore(spec)
     with pytest.raises(ValueError, match="disagrees"):
-        fresh.load_state_dict(bad)
+        FrameReplayStore(spec).load_state_dict(bad)
+
+    bad_dtype = deepcopy(saved_replay_sd)
+    bad_dtype["store"]["state"]["frames"] = bad_dtype["store"]["state"]["frames"].astype(np.float32)
+    with pytest.raises(ValueError, match="frames"):
+        FrameReplayStore(spec).load_state_dict(bad_dtype)
+
+    bad_lane = deepcopy(saved_replay_sd)
+    del bad_lane["lanes"][0]["segment_step"]
+    with pytest.raises(ValueError, match="lane"):
+        FrameReplayStore(spec).load_state_dict(bad_lane)
 
 
 class _TinyPixelEnv(gym.Env):
@@ -381,7 +566,6 @@ class _TinyRecurrentModel(nn.Module):
         super().__init__()
         self.memory = MemoryCore(16, MemoryConfig(cell=cell, hidden_size=4, layers=1, learnable_init=False))
         self.head = nn.Linear(4, 2)
-        self.diag = nn.Linear(16, 1)
 
     def forward(self, observations: torch.Tensor, state):
         flat = observations.reshape(*observations.shape[:2], -1).float() / 255.0
@@ -390,11 +574,6 @@ class _TinyRecurrentModel(nn.Module):
 
     def initial_state(self, batch_size: int):
         return self.memory.initial_state(batch_size)
-
-    def diag_values(self, batch):
-        obs = batch.observations[:, :-1][batch.learning_mask]
-        flat = obs[:, -1].reshape(obs.shape[0], -1).float() / 255.0
-        return self.diag(flat)
 
 
 def test_r07_parity_between_recurrent_replay_store_and_frame_replay_store() -> None:
@@ -444,13 +623,20 @@ def test_r07_parity_between_recurrent_replay_store_and_frame_replay_store() -> N
         assert torch.equal(r12_batch.lookahead_valid[0], r07_row.lookahead_valid)
         assert torch.equal(r12_batch.transition_valid[0], r07_row.transition_valid)
         assert torch.equal(r12_batch.learning_mask[0], r07_row.learning_mask)
+        for flag in ("terminated", "truncated", "life_lost", "segment_end", "autoreset", "episode_reset"):
+            assert torch.equal(getattr(r12_batch, flag)[0], getattr(r07_row, flag)), f"boundary mismatch: {flag}"
+        assert r12_batch.sequences[0].actor_id == r07_row.actor_id
+        assert r12_batch.sequences[0].episode_id == r07_row.episode_id
+        assert r12_batch.sequences[0].segment_id == r07_row.segment_id
+        assert r12_batch.sequences[0].start_step_id == r07_row.start_step_id
+        assert r12_batch.sequences[0].behavior == r07_row.behavior
         assert torch.equal(r12_batch.pre_state[0], r07_row.pre_state[0])
         assert torch.equal(r12_batch.pre_state[1], r07_row.pre_state[1])
 
-    # Confirm readout_replay runs directly on FrameReplayBatch and matches RecurrentReplayBatch.
+    # Confirm readout_replay runs directly on FrameReplayBatch and matches RecurrentReplayBatch outputs & carry.
     r07_batch = RecurrentUniformSampler(7).sample(r07_store, len(r07_store))
     r12_full = r12_store.materializer.materialize([r12_store[i] for i in r07_batch.fifo_positions])
-    # Wrap observation channel squeeze for toy stream compatibility.
+
     class _ObsReadoutModel(nn.Module):
         def initial_state(self, batch_size: int):
             return model.initial_state(batch_size)
@@ -462,11 +648,32 @@ def test_r07_parity_between_recurrent_replay_store_and_frame_replay_store() -> N
     out_r07 = readout_replay(_ObsReadoutModel(), r07_batch, seed=r07_batch.pre_state)
     out_r12 = readout_replay(_ObsReadoutModel(), r12_full, seed=r12_full.pre_state)
     assert torch.allclose(out_r07.outputs, out_r12.outputs)
+    assert torch.allclose(out_r07.final_outputs, out_r12.final_outputs)
+    for p0, p1 in zip(state_parts(out_r07.final_state), state_parts(out_r12.final_state), strict=True):
+        assert torch.allclose(p0, p1)
 
 
 @pytest.mark.parametrize("cell", ["GRU", "LSTM"])
 def test_recurrent_learner_end_to_end_with_frame_replay_store(cell: str) -> None:
     window = ReplayWindow(burn_in=1, learning=2, horizon=2)
+
+    class _ReadoutAdapter(nn.Module):
+        def __init__(self, core: _TinyRecurrentModel):
+            super().__init__()
+            self.core = core
+
+        def initial_state(self, batch_size: int):
+            return self.core.initial_state(batch_size)
+
+        def __call__(self, observations: torch.Tensor, state):
+            # Take newest stacked frame [B, T, H, W] for recurrent readout.
+            return self.core(observations[:, :, -1], state)
+
+    def _compute_values(model: _TinyRecurrentModel, batch) -> torch.Tensor:
+        ro = readout_replay(_ReadoutAdapter(model), batch, seed=batch.pre_state)
+        q_all = ro.outputs[:, :-1][batch.learning_mask]
+        actions = batch.actions[batch.learning_mask].unsqueeze(-1)
+        return q_all.gather(-1, actions)
 
     def build_learner() -> RecurrentLearner:
         with torch.random.fork_rng(devices=[]):
@@ -479,15 +686,15 @@ def test_recurrent_learner_end_to_end_with_frame_replay_store(cell: str) -> None
             target=deepcopy(online),
             optimizer=torch.optim.Adam(online.parameters(), lr=0.01),
             replay=FrameReplayStore(FrameReplaySpec(
-                capacity_frames=32, frame_shape=(4, 4), actions=2, window=window,
+                capacity_frames=20, frame_shape=(4, 4), actions=2, window=window,
                 stack_size=2, cell=cell, layers=1, hidden=4, default_batch_size=2,
             )),
             sampler=FrameUniformSampler(seed=17),
             batch_size=2,
             schedule=Schedule(learning_starts=2, update_interval=1),
             evaluator=lambda model, n: float(n),
-            targets=lambda target, batch: target.diag_values(batch) + batch.rewards[batch.learning_mask].unsqueeze(1),
-            loss=lambda model, batch, targets: (model.diag_values(batch) - targets).square().mean(),
+            targets=lambda target, batch: _compute_values(target, batch) + batch.rewards[batch.learning_mask].unsqueeze(1),
+            loss=lambda model, batch, targets: (_compute_values(model, batch) - targets).square().mean(),
         )
 
     learner = build_learner()
@@ -507,21 +714,67 @@ def test_recurrent_learner_end_to_end_with_frame_replay_store(cell: str) -> None
     choices = (BehaviorChoice("greedy", policy_version=1), BehaviorChoice("greedy", policy_version=1))
     rng = np.random.default_rng(19)
     learner.attach_actor_collection(session, lambda scores: select_behavior(scores, choices, rng=rng))
-    assert learner.collect(6) == 12
-    assert learner.drain_collection() >= 0
-    assert learner.can_update()
-    batch = learner.sample_batch()
-    loss_val = learner.update(batch)
-    assert np.isfinite(loss_val)
+
+    # Collect across >=1 ring wraparound with multiple learner updates executing MemoryCore gradients.
+    mem_before = [p.detach().clone() for p in learner.online.memory.parameters()]
+    updates = 0
+    for _ in range(14):
+        assert learner.collect(1) == 2
+        if learner.can_update():
+            batch = learner.sample_batch()
+            loss_val = learner.update(batch)
+            assert np.isfinite(loss_val)
+            updates += 1
+    assert updates >= 3
+    assert learner.replay.store.total_evicted > 0
+    assert any(not torch.equal(p0, p1) for p0, p1 in zip(mem_before, learner.online.memory.parameters(), strict=True))
+
+    pre_drain_len = len(learner.replay)
+    drained = learner.drain_collection()
+    assert drained == len(learner.replay) - pre_drain_len
     vec.close()
 
     ckpt = learner.state_dict()
     restored = RecurrentLearner.load_state_dict(ckpt, build=build_learner)
     assert restored.counters == learner.counters
     assert len(restored.replay) == len(learner.replay)
-    assert not restored.can_update()
     assert restored.schedule == learner.schedule
     next_orig = learner.sampler.sample(learner.replay, 2)
     next_rest = restored.sampler.sample(restored.replay, 2)
     assert torch.equal(next_orig.sample_ids, next_rest.sample_ids)
     assert torch.equal(next_orig.observations, next_rest.observations)
+
+    # Reusing actor_ids already present in restored FrameReplayStore lane history must be rejected.
+    vec_reused = DummyVecEnv([
+        lambda: NativeBoundaryEnv(_TinyPixelEnv(ep_len=4), life_loss_segments=False, lives_reader=lambda _env: 1),
+        lambda: NativeBoundaryEnv(_TinyPixelEnv(ep_len=4), life_loss_segments=False, lives_reader=lambda _env: 1),
+    ])
+    session_reused = RecurrentActorSession(
+        SB3VecEnvAdapter(vec_reused, require_native_boundaries=True), (0, 1),
+        initial_state=restored.online.initial_state,
+        forward=lambda obs, st: (
+            restored.online(obs.unsqueeze(1), st)[0][:, 0],
+            restored.online(obs.unsqueeze(1), st)[1],
+        ),
+    )
+    with pytest.raises(ValueError, match="actor_ids already present"):
+        restored.attach_actor_collection(session_reused, lambda scores: select_behavior(scores, choices, rng=rng))
+    vec_reused.close()
+
+    # Fresh actor_ids attach and collect cleanly after restore.
+    vec_fresh = DummyVecEnv([
+        lambda: NativeBoundaryEnv(_TinyPixelEnv(ep_len=4), life_loss_segments=False, lives_reader=lambda _env: 1),
+        lambda: NativeBoundaryEnv(_TinyPixelEnv(ep_len=4), life_loss_segments=False, lives_reader=lambda _env: 1),
+    ])
+    session_fresh = RecurrentActorSession(
+        SB3VecEnvAdapter(vec_fresh, require_native_boundaries=True), (10, 11),
+        initial_state=restored.online.initial_state,
+        forward=lambda obs, st: (
+            restored.online(obs.unsqueeze(1), st)[0][:, 0],
+            restored.online(obs.unsqueeze(1), st)[1],
+        ),
+    )
+    session_fresh.reset(seed=23)
+    restored.attach_actor_collection(session_fresh, lambda scores: select_behavior(scores, choices, rng=rng))
+    assert restored.collect(2) == 4
+    vec_fresh.close()

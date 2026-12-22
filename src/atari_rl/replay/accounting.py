@@ -46,7 +46,12 @@ def estimate_materialized_sequence_bytes(
 
 @dataclass(frozen=True, kw_only=True)
 class FrameReplayMemoryReport:
-    """Structured separation of durable replay storage and ephemeral staging memory."""
+    """Structured separation of durable replay storage and ephemeral staging memory.
+
+    ``index_bytes`` measures backing bytes for NumPy ``SequenceIndex`` arrays
+    (excluding Python heap objects such as ``_plans``, ``_reasons``, and lane
+    cursor dicts).
+    """
 
     capacity_unit: str
     capacity_frames_or_transitions: int
@@ -85,50 +90,51 @@ def build_memory_report(replay: FrameReplayStore) -> FrameReplayMemoryReport:
     """Collect exact durable and ephemeral byte counts from a live FrameReplayStore."""
     store = replay.store
     index = replay.index
-    staging = replay.staging_pool.stats()
-    breakdown = store.storage_bytes_breakdown()
-    span = store.history_span()
-    idx_bytes = index.index_bytes()
-    priority_bytes = 0  # Reserved for R14 SumTree/MinTree priority indexing.
+    with store.lock:
+        staging = replay.staging_pool.stats()
+        breakdown = store.storage_bytes_breakdown()
+        span = store.history_span()
+        idx_bytes = index.index_bytes()
+        priority_bytes = 0  # Reserved for R14 SumTree/MinTree priority indexing.
 
-    total_durable = (
-        breakdown["raw_frame_bytes"]
-        + breakdown["transition_metadata_bytes"]
-        + idx_bytes
-        + breakdown["recurrent_state_bytes"]
-        + breakdown["bootstrap_behavior_metadata_bytes"]
-        + priority_bytes
-    )
-    return FrameReplayMemoryReport(
-        capacity_unit=CAPACITY_UNIT,
-        capacity_frames_or_transitions=store.capacity_frames,
-        current_frames_or_transitions=span["occupied_frames"] or 0,
-        valid_sequence_starts=index.valid_start_count,
-        raw_frame_bytes=breakdown["raw_frame_bytes"],
-        transition_metadata_bytes=breakdown["transition_metadata_bytes"],
-        index_bytes=idx_bytes,
-        recurrent_state_bytes=breakdown["recurrent_state_bytes"],
-        bootstrap_behavior_metadata_bytes=breakdown["bootstrap_behavior_metadata_bytes"],
-        priority_bytes=priority_bytes,
-        total_replay_bytes=total_durable,
-        staging_pool_bytes=int(staging["staging_pool_bytes"]),
-        staging_inflight_batches=int(staging["staging_inflight_batches"]),
-        staging_max_inflight_batches=int(staging["staging_max_inflight_batches"]),
-        pin_memory_requested=bool(staging["pin_memory_requested"]),
-        pin_memory_active=bool(staging["pin_memory_active"]),
-        feature_cache_bytes=0,  # Baseline R12 maintains no unversioned permanent feature cache.
-        write_cursor=store.write_cursor,
-        total_inserted=store.total_inserted,
-        evicted_frames=store.total_evicted,
-        oldest_retained_id=span["oldest_retained_frame_id"],
-        newest_retained_id=span["newest_retained_frame_id"],
-        retained_decisions=span["retained_decisions"] or 0,
-        retained_episodes=span["retained_episodes"] or 0,
-        retained_decision_span=span["retained_decision_span"] or 0,
-        state_snapshot_stride=store.spec.state_snapshot_stride,
-        state_pool_capacity=store.state_pool_capacity,
-        state_pool_used=store.state_pool_used,
-    )
+        total_durable = (
+            breakdown["raw_frame_bytes"]
+            + breakdown["transition_metadata_bytes"]
+            + idx_bytes
+            + breakdown["recurrent_state_bytes"]
+            + breakdown["bootstrap_behavior_metadata_bytes"]
+            + priority_bytes
+        )
+        return FrameReplayMemoryReport(
+            capacity_unit=CAPACITY_UNIT,
+            capacity_frames_or_transitions=store.capacity_frames,
+            current_frames_or_transitions=span["occupied_frames"] or 0,
+            valid_sequence_starts=index.valid_start_count,
+            raw_frame_bytes=breakdown["raw_frame_bytes"],
+            transition_metadata_bytes=breakdown["transition_metadata_bytes"],
+            index_bytes=idx_bytes,
+            recurrent_state_bytes=breakdown["recurrent_state_bytes"],
+            bootstrap_behavior_metadata_bytes=breakdown["bootstrap_behavior_metadata_bytes"],
+            priority_bytes=priority_bytes,
+            total_replay_bytes=total_durable,
+            staging_pool_bytes=int(staging["staging_pool_bytes"]),
+            staging_inflight_batches=int(staging["staging_inflight_batches"]),
+            staging_max_inflight_batches=int(staging["staging_max_inflight_batches"]),
+            pin_memory_requested=bool(staging["pin_memory_requested"]),
+            pin_memory_active=bool(staging["pin_memory_active"]),
+            feature_cache_bytes=0,  # Baseline R12 maintains no unversioned permanent feature cache.
+            write_cursor=store.write_cursor,
+            total_inserted=store.total_inserted,
+            evicted_frames=store.total_evicted,
+            oldest_retained_id=span["oldest_retained_frame_id"],
+            newest_retained_id=span["newest_retained_frame_id"],
+            retained_decisions=span["retained_decisions"] or 0,
+            retained_episodes=span["retained_episodes"] or 0,
+            retained_decision_span=span["retained_decision_span"] or 0,
+            state_snapshot_stride=store.spec.state_snapshot_stride,
+            state_pool_capacity=store.state_pool_capacity,
+            state_pool_used=store.state_pool_used,
+        )
 
 
 def build_storage_report(replay: FrameReplayStore) -> dict[str, int | str | bool | None]:
@@ -155,6 +161,7 @@ def build_storage_report(replay: FrameReplayStore) -> dict[str, int | str | bool
         "staging_bytes": report.staging_pool_bytes,
         "staging_inflight_batches": report.staging_inflight_batches,
         "staging_max_inflight_batches": report.staging_max_inflight_batches,
+        "pin_memory_requested": report.pin_memory_requested,
         "pin_memory_active": report.pin_memory_active,
         "feature_cache_bytes": report.feature_cache_bytes,
         "retained_decisions": report.retained_decisions,
