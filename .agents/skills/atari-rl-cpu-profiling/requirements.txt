@@ -1,0 +1,19 @@
+# Pinned mirror of pyproject.toml / uv.lock for atari-rl-cpu-profiling.
+# Authoritative install command (run from repo root):
+#   uv sync --locked --extra diagnostics
+# Python requirement: ==3.11.* (checked-in .python-version: 3.11.17)
+# Linux x86_64 CPU PyTorch index: https://download.pytorch.org/whl/cpu
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch==2.5.1+cpu
+numpy==2.4.6
+gymnasium==1.2.3
+ale-py==0.10.2
+stable-baselines3==2.7.1
+sb3-contrib==2.7.1
+opencv-python==5.0.0.93
+tensorboard==2.21.0
+matplotlib==3.11.2
+seaborn==0.13.2
+pandas==3.1.1
+pytest==9.1.1
