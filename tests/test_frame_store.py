@@ -289,7 +289,62 @@ def test_storage_bytes_breakdown_matches_backing_arrays() -> None:
     assert bytes_map["bootstrap_behavior_metadata_bytes"] == 16 * (2 + 4 + 8 + 8 + 3)
     expected_state = 16 * (1 + 4 + 8) + 2 * (16 * 1 * 5 * 4)
     assert bytes_map["recurrent_state_bytes"] == expected_state
-    assert bytes_map["transition_metadata_bytes"] > 0
+    # 11 bools (11) + 4 int32 (16) + 12 int64 (96) + 1 float32 reward (4) = 127 bytes/slot
+    assert bytes_map["transition_metadata_bytes"] == 16 * (11 + 16 + 96 + 4)
+
+
+def test_frame_store_terminal_and_cross_segment_links_and_overflow_guards() -> None:
+    store = FrameStore(FrameStoreSpec(
+        capacity_frames=8, frame_shape=(2, 2), actions=2,
+        cell="GRU", layers=1, hidden=2, state_snapshot_stride=2, state_pool_capacity=2,
+    ))
+    r0, _ = store.append_frame(_frame(1, (2, 2)), actor_id=0, episode_id=0, segment_id=0, step_id=0, observation_reset=True)
+    # Overflowing behavior_noise_ref must NOT leak a state_free_list slot or attach transition.
+    with pytest.raises(ValueError, match="exceeds supported integer range"):
+        store.attach_transition(
+            r0, action=0, reward=0.0, boundary=_life_loss_boundary(), terminal_obs_available=True,
+            behavior_noise_ref=2**63, pre_state=torch.ones((1, 1, 2)),
+        )
+    assert store.state_pool_used == 0
+    assert store.total_transitions == 0
+
+    store.attach_transition(
+        r0, action=0, reward=0.0, boundary=_life_loss_boundary(), terminal_obs_available=True,
+        pre_state=torch.ones((1, 1, 2)),
+    )
+    r_term, _ = store.append_frame(
+        _frame(2, (2, 2)), actor_id=0, episode_id=0, segment_id=0, step_id=1,
+        is_terminal_frame=True, prev_ref=r0,
+    )
+    # Duplicate terminal frame on same predecessor must fail.
+    with pytest.raises(ValueError, match="live terminal frame"):
+        store.append_frame(
+            _frame(3, (2, 2)), actor_id=0, episode_id=0, segment_id=0, step_id=1,
+            is_terminal_frame=True, prev_ref=r0,
+        )
+    # Cross-segment continuation keeps terminal_next link intact!
+    r_seg1, _ = store.append_frame(
+        _frame(4, (2, 2)), actor_id=0, episode_id=0, segment_id=1, step_id=1,
+        observation_reset=True, prev_ref=r0,
+    )
+    assert store.terminal_slot_if_alive(r0.slot) == r_term.slot
+    assert store.next_slot_if_alive(r0.slot, require_same_segment=False) == r_seg1.slot
+    assert store.next_slot_if_alive(r0.slot, require_same_segment=True) is None
+
+    # Intra-segment branching on a live successor must fail.
+    with pytest.raises(ValueError, match="live successor link"):
+        store.append_frame(
+            _frame(5, (2, 2)), actor_id=0, episode_id=0, segment_id=1, step_id=2,
+            observation_reset=True, prev_ref=r0,
+        )
+
+    # episode_id > int64.max must be rejected before mutating ring.
+    before_ins = store.total_inserted
+    with pytest.raises(ValueError, match="int64 range"):
+        store.append_frame(
+            _frame(6, (2, 2)), actor_id=0, episode_id=2**63, segment_id=0, step_id=0, observation_reset=True,
+        )
+    assert store.total_inserted == before_ins
 
 
 def test_frame_store_state_dict_roundtrip_and_tamper_rejection() -> None:
@@ -326,6 +381,7 @@ def test_frame_store_state_dict_roundtrip_and_tamper_rejection() -> None:
     assert restored.next_frame_id == store.next_frame_id
     assert restored.state_pool_used == store.state_pool_used
     assert restored.history_span() == store.history_span()
+    assert restored.epoch == 1
     assert last_ref is not None
     assert restored.is_alive(last_ref)
     assert np.array_equal(restored.resolve_frame(last_ref).frame, store.resolve_frame(last_ref).frame)
@@ -360,7 +416,38 @@ def test_frame_store_state_dict_roundtrip_and_tamper_rejection() -> None:
     with pytest.raises(ValueError, match="generation"):
         restored.load_state_dict(bad_gen)
 
+    bad_gen_max = deepcopy(saved)
+    bad_gen_max["state"]["generation"][0] = np.iinfo(np.int64).max
+    with pytest.raises(ValueError, match="generation"):
+        restored.load_state_dict(bad_gen_max)
+
+    bad_neg_counters = deepcopy(saved)
+    bad_neg_counters["state"]["total_inserted"] = -5
+    bad_neg_counters["state"]["total_evicted"] = -5
+    with pytest.raises(ValueError, match="nonnegative int"):
+        restored.load_state_dict(bad_neg_counters)
+
+    bad_missing_key = deepcopy(saved)
+    del bad_missing_key["state"]["dropped_state_snapshots"]
+    with pytest.raises(ValueError, match="missing or unexpected keys"):
+        restored.load_state_dict(bad_missing_key)
+
+    bad_action = deepcopy(saved)
+    bad_action["state"]["action"][0] = 99
+    with pytest.raises(ValueError, match="action out of range"):
+        restored.load_state_dict(bad_action)
+
     bad_vocab = deepcopy(saved)
     bad_vocab["state"]["source_vocab"] = ["dup", "dup"]
     with pytest.raises(ValueError, match="source_vocab"):
         restored.load_state_dict(bad_vocab)
+
+    # Dense state pool requires state_pool_index[slot] == slot.
+    dense_spec = FrameStoreSpec(capacity_frames=4, frame_shape=(2, 2), actions=2, cell="GRU", layers=1, hidden=2)
+    dense = FrameStore(dense_spec)
+    dr0, _ = dense.append_frame(_frame(1, (2, 2)), actor_id=0, episode_id=0, segment_id=0, step_id=0, observation_reset=True)
+    dense.attach_transition(dr0, action=0, reward=0.0, boundary=_open_boundary(), pre_state=torch.zeros((1, 1, 2)))
+    bad_dense = deepcopy(dense.state_dict())
+    bad_dense["state"]["state_pool_index"][0] = 1
+    with pytest.raises(ValueError, match="state_pool_index"):
+        dense.load_state_dict(bad_dense)

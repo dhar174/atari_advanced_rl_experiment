@@ -115,6 +115,7 @@ class EvictionNotice:
     old_segment_id: int
     old_prev_slot: int
     old_next_slot: int
+    old_terminal_next_slot: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +134,9 @@ class SlotView:
     next_slot: int
     next_generation: int
     next_frame_id: int
+    terminal_next_slot: int
+    terminal_next_generation: int
+    terminal_next_frame_id: int
     has_transition: bool
     action: int
     reward: float
@@ -176,7 +180,9 @@ class FrameStore:
 
     Slot reuse increments the slot's 64-bit generation before clearing occupancy
     and writing new payload, so stale FrameRefs and stale neighbor links can
-    never alias a newer occupant.
+    never alias a newer occupant. Within-segment terminal lookahead links are
+    stored separately from cross-segment visual-stack forward links so life-loss
+    continuation cannot overwrite a terminal observation link.
     """
 
     VERSION: ClassVar[int] = 1
@@ -207,6 +213,9 @@ class FrameStore:
         self._next_slot = np.full(cap, -1, dtype=np.int32)
         self._next_gen = np.full(cap, -1, dtype=np.int64)
         self._next_frame_id = np.full(cap, -1, dtype=np.int64)
+        self._terminal_next_slot = np.full(cap, -1, dtype=np.int32)
+        self._terminal_next_gen = np.full(cap, -1, dtype=np.int64)
+        self._terminal_next_frame_id = np.full(cap, -1, dtype=np.int64)
 
         self._has_transition = np.zeros(cap, dtype=bool)
         self._action = np.zeros(cap, dtype=np.int64)
@@ -252,6 +261,8 @@ class FrameStore:
         self._total_inserted = 0
         self._total_evicted = 0
         self._total_transitions = 0
+        self._dropped_state_snapshots = 0
+        self._epoch = 0
 
     @property
     def spec(self) -> FrameStoreSpec:
@@ -295,6 +306,16 @@ class FrameStore:
             return self._total_transitions
 
     @property
+    def dropped_state_snapshots(self) -> int:
+        with self._lock:
+            return self._dropped_state_snapshots
+
+    @property
+    def epoch(self) -> int:
+        with self._lock:
+            return self._epoch
+
+    @property
     def next_frame_id(self) -> int:
         with self._lock:
             return self._next_frame_id_seq
@@ -325,6 +346,14 @@ class FrameStore:
         self._source_vocab.append(source)
         self._source_to_id[source] = idx
         return idx
+
+    def _check_source_unlocked(self, source: str | None) -> None:
+        if source is None:
+            return
+        if type(source) is not str or not source.strip():
+            raise ValueError("behavior source must be a nonempty string or None")
+        if source not in self._source_to_id and len(self._source_vocab) >= np.iinfo(np.int16).max:
+            raise ValueError("behavior source vocabulary exceeded int16 limit")
 
     def _is_alive_unlocked(self, ref: FrameRef) -> bool:
         slot = ref.slot
@@ -394,6 +423,23 @@ class FrameStore:
                 return None
             return n
 
+    def terminal_slot_if_alive(self, slot: int) -> int | None:
+        with self._lock:
+            if not 0 <= slot < self._spec.capacity_frames or not self._occupied[slot]:
+                return None
+            t = int(self._terminal_next_slot[slot])
+            if t < 0:
+                return None
+            if not self._check_alive_tuple_unlocked(
+                t, int(self._terminal_next_gen[slot]), int(self._terminal_next_frame_id[slot])
+            ):
+                return None
+            if (self._episode_id[t] != self._episode_id[slot]
+                    or self._segment_id[t] != self._segment_id[slot]
+                    or not self._is_terminal_frame[t]):
+                return None
+            return t
+
     def _release_state_slot_unlocked(self, slot: int) -> None:
         pool_idx = int(self._state_pool_index[slot])
         if pool_idx >= 0 and (self._spec.state_snapshot_stride > 1 or self.state_pool_capacity < self.capacity_frames):
@@ -415,6 +461,9 @@ class FrameStore:
         self._next_slot[slot] = -1
         self._next_gen[slot] = -1
         self._next_frame_id[slot] = -1
+        self._terminal_next_slot[slot] = -1
+        self._terminal_next_gen[slot] = -1
+        self._terminal_next_frame_id[slot] = -1
         self._has_transition[slot] = False
         self._action[slot] = 0
         self._reward[slot] = 0.0
@@ -438,6 +487,70 @@ class FrameStore:
                 or frame.shape != self._spec.frame_shape):
             raise ValueError(f"expected uint8 frame with shape {self._spec.frame_shape}")
 
+    def validate_transition_fields(
+        self,
+        *,
+        action: int,
+        reward: float,
+        boundary: ActorBoundary,
+        terminal_obs_available: bool = False,
+        behavior_source: str | None = None,
+        behavior_head: int | None = None,
+        behavior_policy_version: int | None = None,
+        behavior_noise_ref: int | None = None,
+        pre_state: State | None = None,
+        state_policy_version: int | None = None,
+        bootstrap_mask: np.ndarray | None = None,
+    ) -> tuple[int, int, int, int, tuple[torch.Tensor, ...] | None]:
+        """Validate transition arguments without mutating the store."""
+        if type(action) is not int or not 0 <= action < self._spec.actions:
+            raise ValueError(f"action must be an int in [0, {self._spec.actions})")
+        if (type(reward) not in (int, float) or not math.isfinite(reward)
+                or abs(reward) > torch.finfo(torch.float32).max):
+            raise ValueError("reward must be finite float32")
+        _validate_boundary_flags(boundary)
+        if type(terminal_obs_available) is not bool:
+            raise ValueError("terminal_obs_available must be boolean")
+        if terminal_obs_available and not boundary.autoreset:
+            raise ValueError("terminal_obs_available requires autoreset boundary")
+
+        int64_max = int(np.iinfo(np.int64).max)
+        head_val = _validate_optional_nonneg_int("behavior_head", behavior_head, max_value=int(np.iinfo(np.int32).max))
+        policy_ver_val = _validate_optional_nonneg_int("behavior_policy_version", behavior_policy_version, max_value=int64_max)
+        noise_ref_val = _validate_optional_nonneg_int("behavior_noise_ref", behavior_noise_ref, max_value=int64_max)
+        state_ver_val = _validate_optional_nonneg_int(
+            "state_policy_version",
+            behavior_policy_version if state_policy_version is None else state_policy_version,
+            max_value=int64_max,
+        )
+        if behavior_source is not None and (type(behavior_source) is not str or not behavior_source.strip()):
+            raise ValueError("behavior source must be a nonempty string or None")
+
+        if self._spec.bootstrap_heads is not None:
+            if bootstrap_mask is not None:
+                if (not isinstance(bootstrap_mask, np.ndarray)
+                        or bootstrap_mask.dtype != np.bool_
+                        or bootstrap_mask.shape != (self._spec.bootstrap_heads,)):
+                    raise ValueError(f"bootstrap_mask must be bool [{self._spec.bootstrap_heads}]")
+        elif bootstrap_mask is not None:
+            raise ValueError("bootstrap_mask supplied when FrameStoreSpec.bootstrap_heads is None")
+
+        validated_parts: tuple[torch.Tensor, ...] | None = None
+        if pre_state is not None:
+            if not self._spec.states_enabled:
+                raise ValueError("pre_state supplied when recurrent state snapshots are disabled")
+            expected_dtype = _STATE_NUMPY_DTYPES[self._spec.state_dtype]
+            validated_parts = state_parts(
+                pre_state,
+                name="replay pre-state",
+                shape=(self._spec.layers, 1, self._spec.hidden),
+                lstm=self._spec.cell == "LSTM",
+                dtypes=(expected_dtype,),
+            )
+            if any(part.layout != torch.strided or not torch.isfinite(part).all() for part in validated_parts):
+                raise ValueError("expected finite strided replay pre-state")
+        return head_val, policy_ver_val, noise_ref_val, state_ver_val, validated_parts
+
     def append_frame(
         self,
         frame: np.ndarray,
@@ -458,12 +571,17 @@ class FrameStore:
         store lock and before the slot's generation is bumped.
         """
         self._validate_frame(frame)
+        int32_max = int(np.iinfo(np.int32).max)
+        int64_max = int(np.iinfo(np.int64).max)
         for name, value in (("actor_id", actor_id), ("episode_id", episode_id),
                             ("segment_id", segment_id), ("step_id", step_id)):
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
-        if actor_id > np.iinfo(np.int32).max:
+        if actor_id > int32_max:
             raise ValueError("actor_id exceeds int32 range")
+        for name, value in (("episode_id", episode_id), ("segment_id", segment_id), ("step_id", step_id)):
+            if value > int64_max:
+                raise ValueError(f"{name} exceeds int64 range")
         if type(observation_reset) is not bool or type(is_terminal_frame) is not bool:
             raise ValueError("observation_reset and is_terminal_frame must be booleans")
         if observation_reset and is_terminal_frame:
@@ -471,6 +589,10 @@ class FrameStore:
 
         with self._lock:
             target = self._write_cursor
+            if int(self._generation[target]) >= int64_max:
+                raise OverflowError(f"generation counter exhausted at slot {target}")
+            if self._next_frame_id_seq >= int64_max:
+                raise OverflowError("frame_id counter exhausted")
             if prev_ref is not None:
                 if not isinstance(prev_ref, FrameRef):
                     raise ValueError("prev_ref must be a FrameRef or None")
@@ -480,6 +602,26 @@ class FrameStore:
                     raise ValueError("cannot link frames across episode boundary")
                 if self._is_terminal_frame[prev_ref.slot]:
                     raise ValueError("cannot link a frame after a terminal-only frame")
+                if is_terminal_frame:
+                    if prev_ref.segment_id != segment_id:
+                        raise ValueError("terminal frame must share segment_id with its predecessor")
+                    t_existing = int(self._terminal_next_slot[prev_ref.slot])
+                    if t_existing >= 0 and self._check_alive_tuple_unlocked(
+                        t_existing,
+                        int(self._terminal_next_gen[prev_ref.slot]),
+                        int(self._terminal_next_frame_id[prev_ref.slot]),
+                    ):
+                        raise ValueError("predecessor already has a live terminal frame")
+                else:
+                    n_existing = int(self._next_slot[prev_ref.slot])
+                    if n_existing >= 0 and self._check_alive_tuple_unlocked(
+                        n_existing,
+                        int(self._next_gen[prev_ref.slot]),
+                        int(self._next_frame_id[prev_ref.slot]),
+                    ):
+                        raise ValueError("predecessor already has a live successor link")
+                    if prev_ref.segment_id == segment_id and self._segment_end[prev_ref.slot]:
+                        raise ValueError("cannot link a non-terminal frame in the same segment after segment_end")
 
             notice: EvictionNotice | None = None
             if self._occupied[target]:
@@ -491,6 +633,7 @@ class FrameStore:
                     old_segment_id=int(self._segment_id[target]),
                     old_prev_slot=int(self._prev_slot[target]),
                     old_next_slot=int(self._next_slot[target]),
+                    old_terminal_next_slot=int(self._terminal_next_slot[target]),
                 )
                 if before_evict is not None:
                     before_evict(notice)
@@ -522,9 +665,14 @@ class FrameStore:
                 self._prev_frame_id[target] = prev_ref.frame_id
                 # Only update the predecessor's forward link if it was not just evicted by target.
                 if prev_ref.slot != target and self._is_alive_unlocked(prev_ref):
-                    self._next_slot[prev_ref.slot] = target
-                    self._next_gen[prev_ref.slot] = new_gen
-                    self._next_frame_id[prev_ref.slot] = new_frame_id
+                    if is_terminal_frame:
+                        self._terminal_next_slot[prev_ref.slot] = target
+                        self._terminal_next_gen[prev_ref.slot] = new_gen
+                        self._terminal_next_frame_id[prev_ref.slot] = new_frame_id
+                    else:
+                        self._next_slot[prev_ref.slot] = target
+                        self._next_gen[prev_ref.slot] = new_gen
+                        self._next_frame_id[prev_ref.slot] = new_frame_id
 
             self._occupied[target] = True
             self._write_cursor = (target + 1) % self._spec.capacity_frames
@@ -553,6 +701,8 @@ class FrameStore:
         pre_state: State | None = None,
         state_policy_version: int | None = None,
         bootstrap_mask: np.ndarray | None = None,
+        segment_step: int | None = None,
+        always_snapshot: bool = False,
     ) -> bool:
         """Attach write-once transition metadata to an open frontier frame slot.
 
@@ -560,48 +710,25 @@ class FrameStore:
         """
         if not isinstance(ref, FrameRef):
             raise ValueError("ref must be a FrameRef")
-        if type(action) is not int or not 0 <= action < self._spec.actions:
-            raise ValueError(f"action must be an int in [0, {self._spec.actions})")
-        if (type(reward) not in (int, float) or not math.isfinite(reward)
-                or abs(reward) > torch.finfo(torch.float32).max):
-            raise ValueError("reward must be finite float32")
-        _validate_boundary_flags(boundary)
-        if type(terminal_obs_available) is not bool:
-            raise ValueError("terminal_obs_available must be boolean")
-        if terminal_obs_available and not boundary.autoreset:
-            raise ValueError("terminal_obs_available requires autoreset boundary")
-
-        head_val = _validate_optional_nonneg_int("behavior_head", behavior_head, max_value=np.iinfo(np.int32).max)
-        policy_ver_val = _validate_optional_nonneg_int("behavior_policy_version", behavior_policy_version)
-        noise_ref_val = _validate_optional_nonneg_int("behavior_noise_ref", behavior_noise_ref)
-        state_ver_val = _validate_optional_nonneg_int(
-            "state_policy_version",
-            behavior_policy_version if state_policy_version is None else state_policy_version,
-        )
-
-        if self._spec.bootstrap_heads is not None:
-            if bootstrap_mask is not None:
-                if (not isinstance(bootstrap_mask, np.ndarray)
-                        or bootstrap_mask.dtype != np.bool_
-                        or bootstrap_mask.shape != (self._spec.bootstrap_heads,)):
-                    raise ValueError(f"bootstrap_mask must be bool [{self._spec.bootstrap_heads}]")
-        elif bootstrap_mask is not None:
-            raise ValueError("bootstrap_mask supplied when FrameStoreSpec.bootstrap_heads is None")
-
-        validated_parts: tuple[torch.Tensor, ...] | None = None
-        if pre_state is not None:
-            if not self._spec.states_enabled:
-                raise ValueError("pre_state supplied when recurrent state snapshots are disabled")
-            expected_dtype = _STATE_NUMPY_DTYPES[self._spec.state_dtype]
-            validated_parts = state_parts(
-                pre_state,
-                name="replay pre-state",
-                shape=(self._spec.layers, 1, self._spec.hidden),
-                lstm=self._spec.cell == "LSTM",
-                dtypes=(expected_dtype,),
+        if segment_step is not None and (type(segment_step) is not int or segment_step < 0):
+            raise ValueError("segment_step must be a nonnegative integer or None")
+        if type(always_snapshot) is not bool:
+            raise ValueError("always_snapshot must be boolean")
+        head_val, policy_ver_val, noise_ref_val, state_ver_val, validated_parts = (
+            self.validate_transition_fields(
+                action=action,
+                reward=reward,
+                boundary=boundary,
+                terminal_obs_available=terminal_obs_available,
+                behavior_source=behavior_source,
+                behavior_head=behavior_head,
+                behavior_policy_version=behavior_policy_version,
+                behavior_noise_ref=behavior_noise_ref,
+                pre_state=pre_state,
+                state_policy_version=state_policy_version,
+                bootstrap_mask=bootstrap_mask,
             )
-            if any(part.layout != torch.strided or not torch.isfinite(part).all() for part in validated_parts):
-                raise ValueError("expected finite strided replay pre-state")
+        )
 
         with self._lock:
             if not self._is_alive_unlocked(ref):
@@ -611,27 +738,29 @@ class FrameStore:
                 raise ValueError("cannot attach a transition to a terminal-only frame")
             if self._has_transition[slot]:
                 raise ValueError(f"transition already attached to frame {ref.frame_id}")
-
-            source_id = self._intern_source(behavior_source)
+            self._check_source_unlocked(behavior_source)
 
             # Decide whether to store recurrent pre-state before mutating slot.
             stored_state = False
             pool_idx = -1
             if validated_parts is not None and self._state_h is not None:
                 stride = self._spec.state_snapshot_stride
-                step_id = int(self._step_id[slot])
-                eligible = (stride == 1) or (step_id % stride == 0)
+                stride_coord = int(self._step_id[slot]) if segment_step is None else segment_step
+                eligible = always_snapshot or (stride == 1) or (stride_coord % stride == 0)
                 if eligible:
                     if stride == 1 and self.state_pool_capacity == self.capacity_frames:
                         pool_idx = slot
                     elif self._state_free_list:
                         pool_idx = self._state_free_list.pop()
+                    else:
+                        self._dropped_state_snapshots += 1
                     if pool_idx >= 0:
                         self._state_h[pool_idx].copy_(validated_parts[0][:, 0, :].detach().to("cpu"))
                         if self._state_c is not None:
                             self._state_c[pool_idx].copy_(validated_parts[1][:, 0, :].detach().to("cpu"))
                         stored_state = True
 
+            source_id = self._intern_source(behavior_source)
             self._action[slot] = action
             self._reward[slot] = float(reward)
             self._terminated[slot] = boundary.terminated
@@ -679,6 +808,9 @@ class FrameStore:
                 next_slot=int(self._next_slot[s]),
                 next_generation=int(self._next_gen[s]),
                 next_frame_id=int(self._next_frame_id[s]),
+                terminal_next_slot=int(self._terminal_next_slot[s]),
+                terminal_next_generation=int(self._terminal_next_gen[s]),
+                terminal_next_frame_id=int(self._terminal_next_frame_id[s]),
                 has_transition=bool(self._has_transition[s]),
                 action=int(self._action[s]),
                 reward=float(self._reward[s]),
@@ -736,8 +868,9 @@ class FrameStore:
             decisions = int(trans.sum())
             episodes = int(np.unique(self._episode_id[occ]).size)
             if decisions:
-                step_ids = self._step_id[trans]
-                decision_span = int(step_ids.max() - step_ids.min() + 1)
+                # Use monotonic global frame_id across actors rather than mixing per-actor step_ids.
+                trans_fids = self._frame_id[trans]
+                decision_span = int(trans_fids.max() - trans_fids.min() + 1)
             else:
                 decision_span = 0
             return {
@@ -759,6 +892,7 @@ class FrameStore:
                 self._observation_reset, self._is_terminal_frame,
                 self._prev_slot, self._prev_gen, self._prev_frame_id,
                 self._next_slot, self._next_gen, self._next_frame_id,
+                self._terminal_next_slot, self._terminal_next_gen, self._terminal_next_frame_id,
                 self._has_transition, self._action, self._reward,
                 self._terminated, self._truncated, self._life_lost,
                 self._segment_end, self._autoreset, self._episode_reset,
@@ -808,6 +942,9 @@ class FrameStore:
                 "next_slot": self._next_slot.copy(),
                 "next_gen": self._next_gen.copy(),
                 "next_frame_id": self._next_frame_id.copy(),
+                "terminal_next_slot": self._terminal_next_slot.copy(),
+                "terminal_next_gen": self._terminal_next_gen.copy(),
+                "terminal_next_frame_id": self._terminal_next_frame_id.copy(),
                 "has_transition": self._has_transition.copy(),
                 "action": self._action.copy(),
                 "reward": self._reward.copy(),
@@ -836,6 +973,7 @@ class FrameStore:
                 "total_inserted": self._total_inserted,
                 "total_evicted": self._total_evicted,
                 "total_transitions": self._total_transitions,
+                "dropped_state_snapshots": self._dropped_state_snapshots,
             }
             return {
                 "version": self.VERSION,
@@ -883,6 +1021,9 @@ class FrameStore:
             "next_slot": ((cap,), np.int32),
             "next_gen": ((cap,), np.int64),
             "next_frame_id": ((cap,), np.int64),
+            "terminal_next_slot": ((cap,), np.int32),
+            "terminal_next_gen": ((cap,), np.int64),
+            "terminal_next_frame_id": ((cap,), np.int64),
             "has_transition": ((cap,), np.bool_),
             "action": ((cap,), np.int64),
             "reward": ((cap,), np.float32),
@@ -901,38 +1042,97 @@ class FrameStore:
             "state_pool_index": ((cap,), np.int32),
             "state_policy_version": ((cap,), np.int64),
         }
+        scalar_keys = {
+            "write_cursor", "occupied_count", "next_frame_id_seq",
+            "total_inserted", "total_evicted", "total_transitions",
+            "dropped_state_snapshots",
+        }
+        extra_keys = {"source_vocab", "bootstrap_mask", "state_free_list", "state_h", "state_c"}
+        expected_keys = set(required_arrays.keys()) | scalar_keys | extra_keys
+        if set(data.keys()) != expected_keys:
+            raise ValueError("missing or unexpected keys in saved frame store payload")
+
         for key, (shape, dtype) in required_arrays.items():
             arr = data[key]
             if not isinstance(arr, np.ndarray) or arr.shape != shape or arr.dtype != dtype:
                 raise ValueError(f"invalid frame store array {key!r}")
 
-        if not np.isfinite(data["reward"]).all():
-            raise ValueError("nonfinite reward in saved frame store")
-        if (data["generation"] < 0).any():
-            raise ValueError("negative generation in saved frame store")
+        for k in scalar_keys:
+            if type(data[k]) is not int or data[k] < 0:
+                raise ValueError(f"frame store scalar {k!r} must be a nonnegative int")
 
         occ = data["occupied"]
-        occ_count = int(data["occupied_count"])
-        write_cursor = int(data["write_cursor"])
-        next_fid = int(data["next_frame_id_seq"])
-        total_ins = int(data["total_inserted"])
-        total_evict = int(data["total_evicted"])
-        total_trans = int(data["total_transitions"])
-        if any(type(data[k]) is not int for k in (
-            "write_cursor", "occupied_count", "next_frame_id_seq",
-            "total_inserted", "total_evicted", "total_transitions",
-        )):
-            raise ValueError("frame store scalar cursors must be ints")
+        occ_count = data["occupied_count"]
+        write_cursor = data["write_cursor"]
+        next_fid = data["next_frame_id_seq"]
+        total_ins = data["total_inserted"]
+        total_evict = data["total_evicted"]
+        total_trans = data["total_transitions"]
+        dropped_states = data["dropped_state_snapshots"]
+        int64_max = int(np.iinfo(np.int64).max)
+
+        if not np.isfinite(data["reward"]).all():
+            raise ValueError("nonfinite reward in saved frame store")
+        if ((data["generation"] < 0) | (data["generation"] >= int64_max)).any():
+            raise ValueError("invalid generation in saved frame store")
+        if (data["generation"][occ] < 1).any():
+            raise ValueError("occupied slot must have generation >= 1")
         if not 0 <= write_cursor < cap:
             raise ValueError("invalid write_cursor in saved frame store")
         if occ_count != int(occ.sum()) or total_ins - total_evict != occ_count or next_fid < total_ins:
             raise ValueError("inconsistent frame store occupancy counters")
-        if total_trans < int((occ & data["has_transition"]).sum()):
+        if total_trans < int((occ & data["has_transition"]).sum()) or total_trans > total_ins:
             raise ValueError("inconsistent frame store transition counter")
         if total_ins == 0 and write_cursor != 0:
             raise ValueError("empty frame store must have write_cursor == 0")
         if total_ins > 0 and write_cursor != total_ins % cap:
             raise ValueError("write_cursor disagrees with total_inserted")
+
+        # Validate per-slot invariants for occupied entries.
+        occ_fids = data["frame_id"][occ]
+        if ((occ_fids < 0) | (occ_fids >= next_fid)).any():
+            raise ValueError("occupied frame_id out of range")
+        if np.unique(occ_fids).size != int(occ_fids.size):
+            raise ValueError("duplicate frame_id among occupied slots")
+        for id_key in ("actor_id", "episode_id", "segment_id", "step_id"):
+            if (data[id_key][occ] < 0).any():
+                raise ValueError(f"negative {id_key} on occupied slot")
+        if (occ & data["observation_reset"] & data["is_terminal_frame"]).any():
+            raise ValueError("terminal-only frame cannot mark observation_reset")
+        if (occ & data["has_transition"] & data["is_terminal_frame"]).any():
+            raise ValueError("terminal-only frame cannot carry a transition")
+        for link_key in ("prev_slot", "next_slot", "terminal_next_slot"):
+            if ((data[link_key] < -1) | (data[link_key] >= cap)).any():
+                raise ValueError(f"{link_key} out of range")
+
+        trans_occ = occ & data["has_transition"]
+        if trans_occ.any():
+            acts = data["action"][trans_occ]
+            if ((acts < 0) | (acts >= self._spec.actions)).any():
+                raise ValueError("saved action out of range")
+            seg_end = data["segment_end"][trans_occ]
+            autoreset = data["autoreset"][trans_occ]
+            term = data["terminated"][trans_occ]
+            trunc = data["truncated"][trans_occ]
+            life = data["life_lost"][trans_occ]
+            ep_reset = data["episode_reset"][trans_occ]
+            term_avail = data["terminal_obs_available"][trans_occ]
+            if (not np.array_equal(seg_end, autoreset)
+                    or ((term | trunc) & ~ep_reset).any()
+                    or (ep_reset & ~autoreset).any()
+                    or (seg_end & ~(term | trunc | life)).any()
+                    or (term_avail & ~autoreset).any()):
+                raise ValueError("invalid boundary flags in saved frame store")
+        if (occ & ~data["has_transition"] & (
+            data["terminated"] | data["truncated"] | data["life_lost"]
+            | data["segment_end"] | data["autoreset"] | data["episode_reset"]
+            | data["terminal_obs_available"]
+        )).any():
+            raise ValueError("non-transition slot cannot carry boundary flags")
+
+        for meta_key in ("behavior_head", "behavior_policy_version", "behavior_noise_ref", "state_policy_version"):
+            if (data[meta_key] < -1).any():
+                raise ValueError(f"invalid negative {meta_key} in saved frame store")
 
         vocab = data["source_vocab"]
         if type(vocab) is not list or any(type(item) is not str or not item.strip() for item in vocab):
@@ -955,6 +1155,8 @@ class FrameStore:
         free_list = data["state_free_list"]
         if type(free_list) is not list or any(type(x) is not int for x in free_list):
             raise ValueError("invalid state_free_list in saved frame store")
+        if (data["has_state"] & ~trans_occ).any():
+            raise ValueError("has_state requires an occupied transition slot")
         if self._spec.states_enabled:
             pool_cap = self.state_pool_capacity
             expected_shape = (pool_cap, self._spec.layers, self._spec.hidden)
@@ -962,12 +1164,14 @@ class FrameStore:
             for label, tensor, required in (("state_h", state_h, True), ("state_c", state_c, self._spec.cell == "LSTM")):
                 if required:
                     if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
+                            or tensor.layout != torch.strided
                             or tensor.shape != expected_shape or tensor.dtype != expected_dtype
                             or not torch.isfinite(tensor).all()):
                         raise ValueError(f"invalid {label} in saved frame store")
                 elif tensor is not None:
                     raise ValueError(f"unexpected {label} for GRU frame store")
-            used_indices = data["state_pool_index"][occ & data["has_state"]]
+            used_slots = np.nonzero(occ & data["has_state"])[0]
+            used_indices = data["state_pool_index"][used_slots]
             if ((used_indices < 0) | (used_indices >= pool_cap)).any():
                 raise ValueError("state_pool_index out of range")
             if len(set(used_indices.tolist())) != int(used_indices.size):
@@ -978,9 +1182,12 @@ class FrameStore:
                         or (set(free_list) & set(used_indices.tolist()))
                         or len(free_list) + int(used_indices.size) != pool_cap):
                     raise ValueError("inconsistent state_free_list in saved frame store")
-            elif free_list:
-                raise ValueError("unexpected state_free_list entries for dense state pool")
-        elif state_h is not None or state_c is not None or free_list:
+            else:
+                if free_list:
+                    raise ValueError("unexpected state_free_list entries for dense state pool")
+                if not np.array_equal(used_indices, used_slots):
+                    raise ValueError("dense state pool requires state_pool_index[slot] == slot")
+        elif state_h is not None or state_c is not None or free_list or data["has_state"].any():
             raise ValueError("unexpected recurrent state payload when states are disabled")
 
         with self._lock:
@@ -998,3 +1205,5 @@ class FrameStore:
             self._total_inserted = total_ins
             self._total_evicted = total_evict
             self._total_transitions = total_trans
+            self._dropped_state_snapshots = dropped_states
+            self._epoch += 1
