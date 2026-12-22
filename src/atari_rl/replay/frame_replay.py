@@ -101,6 +101,7 @@ class _LaneCursor:
     last_segment_id: int | None = None
     last_boundary_segment_end: bool = False
     last_boundary_episode_reset: bool = False
+    last_post_state_policy_version: int | None = None
     segment_step: int = 0
 
 
@@ -212,6 +213,7 @@ class FrameReplayStore:
         is_terminal_frame: bool,
         prev_ref: FrameRef | None,
         segment_step: int | None,
+        notify: bool = True,
     ) -> tuple[FrameRef, int]:
         affected_holder: list[set[int]] = []
 
@@ -232,8 +234,52 @@ class FrameReplayStore:
         published = 0
         if affected_holder:
             published += self._index.finalize_eviction(affected_holder[0])
-        published += self._index.notify_slot_updated(ref.slot, segment_step=segment_step)
+        if notify:
+            published += self._index.notify_slot_updated(ref.slot, segment_step=segment_step, forward_hops=0)
+        elif segment_step is not None:
+            self._index.record_segment_step(ref.slot, segment_step)
         return ref, published
+
+    def _build_expected_stack_preview_unlocked(
+        self,
+        raw_frame: np.ndarray,
+        *,
+        obs_slot: int | None,
+        prev_link: FrameRef | None,
+        is_reset: bool,
+    ) -> np.ndarray:
+        """Build expected [C, H, W] stack read-only without mutating FrameStore."""
+        c = self._spec.stack_size
+        h, w = self._spec.frame_shape
+        result = np.zeros((c, h, w), dtype=np.uint8)
+        touched: dict[int, tuple[int, int]] = {}
+        if obs_slot is not None:
+            ch_slots, ch_pad = self._materializer._build_stack_indices_unlocked(obs_slot, touched)
+            stack = self._store._frames[ch_slots].copy()
+            if any(ch_pad):
+                stack[np.asarray(ch_pad, dtype=bool)] = 0
+            return stack
+
+        result[-1] = raw_frame
+        if c == 1:
+            return result
+        same_segment = self._spec.stack_boundary == "segment"
+        if (prev_link is None) or (same_segment and is_reset):
+            if self._spec.stack_pad_mode == "repeat_first":
+                result[:-1] = raw_frame
+            return result
+
+        # Shift predecessor's (C - 1) newest frames left and append raw_frame at channel -1.
+        ch_slots, ch_pad = self._materializer._build_stack_indices_unlocked(prev_link.slot, touched)
+        prev_stack = self._store._frames[ch_slots].copy()
+        if any(ch_pad):
+            prev_stack[np.asarray(ch_pad, dtype=bool)] = 0
+        if self._spec.stack_pad_mode == "repeat_first":
+            # Existing repeat_first fill on prev_stack already holds oldest frame.
+            result[:-1] = prev_stack[1:]
+        else:
+            result[:-1] = prev_stack[1:]
+        return result
 
     def _verify_actor_stack_parity(self, obs_ref: FrameRef, expected_stack: np.ndarray) -> None:
         if expected_stack.shape != (self._spec.stack_size, *self._spec.frame_shape):
@@ -247,13 +293,26 @@ class FrameReplayStore:
         if not np.array_equal(reconstructed, expected_stack):
             raise ValueError("reconstructed frame stack disagrees with actor-visible observation")
 
-    def _ingest_step_unlocked(
+    def _normalize_noise_ref(self, behavior: Mapping) -> int | None:
+        raw = behavior.get("noise_ref")
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            raise ValueError("behavior noise_ref must be a nonnegative integer or None")
+        if isinstance(raw, np.integer):
+            return int(raw)
+        if type(raw) is int:
+            return raw
+        raise ValueError("behavior noise_ref must be a nonnegative integer or None")
+
+    def _prepare_step_unlocked(
         self,
         step: ActorStep,
         *,
+        staged_lanes: dict[int, _LaneCursor],
         bootstrap_mask: np.ndarray | None,
         verify_stack_parity: bool,
-    ) -> int:
+    ) -> dict:
         if not isinstance(step.boundary, ActorBoundary):
             raise ValueError("ActorStep.boundary must be an ActorBoundary")
         boundary = step.boundary
@@ -261,6 +320,18 @@ class FrameReplayStore:
             raise ValueError("ActorStep boundary disagrees with terminated/truncated flags")
         if step.terminal_observation is not None and not boundary.autoreset:
             raise ValueError("terminal_observation requires autoreset boundary")
+        for name in ("actor_id", "episode_id", "segment_id", "step_id"):
+            val = getattr(step, name)
+            if type(val) is not int or val < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if step.actor_id > int(np.iinfo(np.int32).max):
+            raise ValueError("actor_id exceeds int32 range")
+        int64_max = int(np.iinfo(np.int64).max)
+        for name in ("episode_id", "segment_id", "step_id"):
+            if getattr(step, name) > int64_max:
+                raise ValueError(f"{name} exceeds int64 range")
+        if type(step.observation_reset) is not bool:
+            raise ValueError("step.observation_reset must be boolean")
 
         raw_obs = self._extract_raw_frame(step.observation, "step.observation")
         raw_next = self._extract_raw_frame(step.next_observation, "step.next_observation")
@@ -269,40 +340,82 @@ class FrameReplayStore:
             if step.terminal_observation is not None else None
         )
 
-        cursor = self._lanes.get(step.actor_id)
-        if cursor is None:
-            cursor = _LaneCursor(actor_id=step.actor_id)
-            self._lanes[step.actor_id] = cursor
+        noise_ref = self._normalize_noise_ref(step.behavior)
+        behavior_policy_version = step.behavior.get("policy_version")
+        behavior_source = step.behavior.get("source")
+        behavior_head = step.behavior.get("head")
 
-        published = 0
-        obs_ref: FrameRef | None = None
-        is_new_segment = False
+        prev_cursor = staged_lanes.get(step.actor_id)
+        cursor = _LaneCursor(actor_id=step.actor_id) if prev_cursor is None else _LaneCursor(
+            actor_id=prev_cursor.actor_id,
+            open_frontier_ref=prev_cursor.open_frontier_ref,
+            last_decision_ref=prev_cursor.last_decision_ref,
+            last_step_id=prev_cursor.last_step_id,
+            last_episode_id=prev_cursor.last_episode_id,
+            last_segment_id=prev_cursor.last_segment_id,
+            last_boundary_segment_end=prev_cursor.last_boundary_segment_end,
+            last_boundary_episode_reset=prev_cursor.last_boundary_episode_reset,
+            last_post_state_policy_version=prev_cursor.last_post_state_policy_version,
+            segment_step=prev_cursor.segment_step,
+        )
 
+        flush_prior_frontier: FrameRef | None = None
         if cursor.last_step_id is not None:
             if step.step_id != cursor.last_step_id + 1:
                 raise ValueError(f"decision gap for actor {step.actor_id}")
+            assert cursor.last_segment_id is not None and cursor.last_episode_id is not None
             following_seg = cursor.last_segment_id + int(cursor.last_boundary_segment_end)
             following_ep = cursor.last_episode_id + int(cursor.last_boundary_episode_reset)
             extra_resets = step.segment_id - following_seg
             if extra_resets > 0 and step.episode_id == following_ep + extra_resets and step.observation_reset:
                 is_new_segment = True
+                if cursor.open_frontier_ref is not None and self._store.is_alive(cursor.open_frontier_ref):
+                    flush_prior_frontier = cursor.open_frontier_ref
             elif (extra_resets != 0 or step.episode_id != following_ep
                   or step.observation_reset != cursor.last_boundary_segment_end):
                 raise ValueError(f"inconsistent episode, segment or reset for actor {step.actor_id}")
             else:
                 is_new_segment = cursor.last_boundary_segment_end
         else:
+            if not step.observation_reset:
+                raise ValueError(f"first step for actor {step.actor_id} must mark observation_reset=True")
             is_new_segment = True
 
-        # Reuse open frontier slot when continuous inside the same segment.
-        if (not is_new_segment and cursor.open_frontier_ref is not None
-                and self._store.is_alive(cursor.open_frontier_ref)):
+        # State producing policy version: previous decision's version inside a live segment,
+        # else the current step's policy version at a fresh segment reset.
+        state_policy_version = (
+            behavior_policy_version
+            if (is_new_segment or cursor.last_post_state_policy_version is None)
+            else cursor.last_post_state_policy_version
+        )
+        self._store.validate_transition_fields(
+            action=step.action,
+            reward=step.reward,
+            boundary=boundary,
+            terminal_obs_available=(raw_term is not None),
+            behavior_source=behavior_source,  # type: ignore[arg-type]
+            behavior_head=behavior_head,  # type: ignore[arg-type]
+            behavior_policy_version=behavior_policy_version,  # type: ignore[arg-type]
+            behavior_noise_ref=noise_ref,
+            pre_state=step.pre_state if self._spec.cell is not None else None,
+            state_policy_version=state_policy_version,  # type: ignore[arg-type]
+            bootstrap_mask=bootstrap_mask,
+        )
+        self._store._check_source_unlocked(behavior_source)  # type: ignore[arg-type]
+
+        reuse_frontier = (
+            not is_new_segment
+            and cursor.open_frontier_ref is not None
+            and self._store.is_alive(cursor.open_frontier_ref)
+        )
+        if reuse_frontier:
+            assert cursor.open_frontier_ref is not None
             if not self._store.frame_matches(cursor.open_frontier_ref, raw_obs):
                 raise ValueError(f"observation disagrees with previous successor for actor {step.actor_id}")
-            obs_ref = cursor.open_frontier_ref
             seg_step = cursor.segment_step
-        else:
             prev_link: FrameRef | None = None
+        else:
+            prev_link = None
             if (is_new_segment and self._spec.stack_boundary == "episode"
                     and cursor.last_decision_ref is not None
                     and cursor.last_episode_id == step.episode_id
@@ -310,6 +423,69 @@ class FrameReplayStore:
                     and self._store.is_alive(cursor.last_decision_ref)):
                 prev_link = cursor.last_decision_ref
             seg_step = 0 if is_new_segment else cursor.segment_step
+
+        if verify_stack_parity:
+            if step.observation.shape == (self._spec.stack_size, *self._spec.frame_shape):
+                expected = self._build_expected_stack_preview_unlocked(
+                    raw_obs,
+                    obs_slot=(cursor.open_frontier_ref.slot if reuse_frontier and cursor.open_frontier_ref else None),
+                    prev_link=prev_link,
+                    is_reset=step.observation_reset,
+                )
+                if not np.array_equal(expected, step.observation):
+                    raise ValueError("reconstructed frame stack disagrees with actor-visible observation")
+            if raw_term is not None and step.terminal_observation is not None:
+                if step.terminal_observation.shape == (self._spec.stack_size, *self._spec.frame_shape):
+                    obs_stack = self._build_expected_stack_preview_unlocked(
+                        raw_obs,
+                        obs_slot=(cursor.open_frontier_ref.slot if reuse_frontier and cursor.open_frontier_ref else None),
+                        prev_link=prev_link,
+                        is_reset=step.observation_reset,
+                    )
+                    expected_term = np.zeros_like(obs_stack)
+                    expected_term[-1] = raw_term
+                    if self._spec.stack_size > 1:
+                        expected_term[:-1] = obs_stack[1:]
+                    if not np.array_equal(expected_term, step.terminal_observation):
+                        raise ValueError("reconstructed terminal frame stack disagrees with actor-visible observation")
+
+        staged_lanes[step.actor_id] = cursor
+        return {
+            "step": step,
+            "boundary": boundary,
+            "raw_obs": raw_obs,
+            "raw_next": raw_next,
+            "raw_term": raw_term,
+            "noise_ref": noise_ref,
+            "behavior_source": behavior_source,
+            "behavior_head": behavior_head,
+            "behavior_policy_version": behavior_policy_version,
+            "state_policy_version": state_policy_version,
+            "bootstrap_mask": bootstrap_mask,
+            "reuse_frontier": reuse_frontier,
+            "prev_link": prev_link,
+            "seg_step": seg_step,
+            "flush_prior_frontier": flush_prior_frontier,
+            "cursor": cursor,
+        }
+
+    def _commit_prepared_step_unlocked(self, prepared: dict) -> int:
+        step: ActorStep = prepared["step"]
+        boundary: ActorBoundary = prepared["boundary"]
+        raw_obs: np.ndarray = prepared["raw_obs"]
+        raw_next: np.ndarray = prepared["raw_next"]
+        raw_term: np.ndarray | None = prepared["raw_term"]
+        cursor: _LaneCursor = prepared["cursor"]
+        seg_step: int = prepared["seg_step"]
+        published = 0
+
+        flush_ref: FrameRef | None = prepared["flush_prior_frontier"]
+        if flush_ref is not None and self._store.is_alive(flush_ref):
+            published += self._index.mark_open_tail_flushed(flush_ref.slot)
+
+        if prepared["reuse_frontier"] and cursor.open_frontier_ref is not None and self._store.is_alive(cursor.open_frontier_ref):
+            obs_ref = cursor.open_frontier_ref
+        else:
             obs_ref, pub = self._append_frame_indexed(
                 raw_obs,
                 actor_id=step.actor_id,
@@ -318,32 +494,30 @@ class FrameReplayStore:
                 step_id=step.step_id,
                 observation_reset=step.observation_reset,
                 is_terminal_frame=False,
-                prev_ref=prev_link,
+                prev_ref=prepared["prev_link"],
                 segment_step=seg_step,
+                notify=False,
             )
             published += pub
 
-        if verify_stack_parity:
-            self._verify_actor_stack_parity(obs_ref, step.observation)
-
-        # Attach write-once transition metadata to obs_ref.
-        noise_ref_raw = step.behavior.get("noise_ref")
-        noise_ref = noise_ref_raw if isinstance(noise_ref_raw, int) else None
         self._store.attach_transition(
             obs_ref,
             action=step.action,
             reward=step.reward,
             boundary=boundary,
             terminal_obs_available=(raw_term is not None),
-            behavior_source=step.behavior.get("source"),  # type: ignore[arg-type]
-            behavior_head=step.behavior.get("head"),  # type: ignore[arg-type]
-            behavior_policy_version=step.behavior.get("policy_version"),  # type: ignore[arg-type]
-            behavior_noise_ref=noise_ref,
+            behavior_source=prepared["behavior_source"],
+            behavior_head=prepared["behavior_head"],
+            behavior_policy_version=prepared["behavior_policy_version"],
+            behavior_noise_ref=prepared["noise_ref"],
             pre_state=step.pre_state if self._spec.cell is not None else None,
-            bootstrap_mask=bootstrap_mask,
+            state_policy_version=prepared["state_policy_version"],
+            bootstrap_mask=prepared["bootstrap_mask"],
+            segment_step=seg_step,
+            always_snapshot=step.observation_reset,
         )
-        published += self._index.notify_slot_updated(obs_ref.slot, segment_step=seg_step)
 
+        # Append successor/terminal frame before notifying index so flushed starts do not churn.
         if boundary.segment_end:
             if raw_term is not None:
                 _, pub = self._append_frame_indexed(
@@ -356,10 +530,13 @@ class FrameReplayStore:
                     is_terminal_frame=True,
                     prev_ref=obs_ref,
                     segment_step=seg_step + 1,
+                    notify=False,
                 )
                 published += pub
+            published += self._index.notify_slot_updated(obs_ref.slot, segment_step=seg_step, forward_hops=0)
             cursor.open_frontier_ref = None
             cursor.segment_step = 0
+            cursor.last_post_state_policy_version = None
         else:
             frontier_ref, pub = self._append_frame_indexed(
                 raw_next,
@@ -371,10 +548,14 @@ class FrameReplayStore:
                 is_terminal_frame=False,
                 prev_ref=obs_ref,
                 segment_step=seg_step + 1,
+                notify=False,
             )
             published += pub
+            published += self._index.notify_slot_updated(frontier_ref.slot, segment_step=seg_step + 1, forward_hops=0)
             cursor.open_frontier_ref = frontier_ref
             cursor.segment_step = seg_step + 1
+            pol_ver = prepared["behavior_policy_version"]
+            cursor.last_post_state_policy_version = pol_ver if type(pol_ver) is int else None
 
         cursor.last_decision_ref = obs_ref
         cursor.last_step_id = step.step_id
@@ -382,6 +563,7 @@ class FrameReplayStore:
         cursor.last_segment_id = step.segment_id
         cursor.last_boundary_segment_end = boundary.segment_end
         cursor.last_boundary_episode_reset = boundary.episode_reset
+        self._lanes[step.actor_id] = cursor
         return published
 
     def append_tick(
@@ -391,22 +573,42 @@ class FrameReplayStore:
         bootstrap_masks: np.ndarray | None = None,
         verify_stack_parity: bool = False,
     ) -> int:
-        """Ingest one vector actor tick atomically under store.lock and return newly published starts."""
+        """Validate the entire vector tick before committing under store.lock.
+
+        Validation errors (including mid-tick lane failures, stack parity errors,
+        or invalid actions/rewards/boundaries) raise before any ring slot, index
+        entry, or lane cursor is mutated.
+        """
         steps = tuple(records)
         if not steps:
             return 0
         if bootstrap_masks is not None:
+            if self._spec.bootstrap_heads is None:
+                raise ValueError("bootstrap_masks supplied when FrameReplaySpec.bootstrap_heads is None")
             if (not isinstance(bootstrap_masks, np.ndarray) or bootstrap_masks.dtype != np.bool_
                     or bootstrap_masks.shape != (len(steps), self._spec.bootstrap_heads)):
                 raise ValueError(f"bootstrap_masks must be bool [{len(steps)}, {self._spec.bootstrap_heads}]")
 
         published = 0
         with self._store.lock:
+            staged_lanes = dict(self._lanes)
+            seen_actors: set[int] = set()
+            prepared_steps = []
             for idx, step in enumerate(steps):
+                if step.actor_id in seen_actors:
+                    raise ValueError(f"duplicate actor_id {step.actor_id} within a single tick")
+                seen_actors.add(step.actor_id)
                 mask = bootstrap_masks[idx] if bootstrap_masks is not None else None
-                published += self._ingest_step_unlocked(
-                    step, bootstrap_mask=mask, verify_stack_parity=verify_stack_parity,
+                prepared_steps.append(
+                    self._prepare_step_unlocked(
+                        step,
+                        staged_lanes=staged_lanes,
+                        bootstrap_mask=mask,
+                        verify_stack_parity=verify_stack_parity,
+                    )
                 )
+            for prepared in prepared_steps:
+                published += self._commit_prepared_step_unlocked(prepared)
         return published
 
     def append(self, item: ActorStep) -> None:
@@ -426,8 +628,12 @@ class FrameReplayStore:
         with self._store.lock:
             if self._store.total_transitions != counters.real_agent_decisions:
                 raise ValueError("frame replay decisions disagree with learner counters")
+            if self._store.total_transitions > self._store.total_inserted:
+                raise ValueError("frame replay decisions exceed inserted frames")
             if self._index.published_starts != counters.collected_sequences:
                 raise ValueError("frame replay published starts disagree with learner counters")
+            if counters.collected_sequences > counters.real_agent_decisions:
+                raise ValueError("published sequence starts exceed real agent decisions")
             if self._index.valid_start_count > counters.collected_sequences:
                 raise ValueError("valid sequence starts exceed published starts")
 
@@ -445,6 +651,7 @@ class FrameReplayStore:
                     "last_segment_id": c.last_segment_id,
                     "last_boundary_segment_end": c.last_boundary_segment_end,
                     "last_boundary_episode_reset": c.last_boundary_episode_reset,
+                    "last_post_state_policy_version": c.last_post_state_policy_version,
                     "segment_step": c.segment_step,
                 })
             return {
@@ -454,6 +661,66 @@ class FrameReplayStore:
                 "index": self._index.state_dict(),
                 "lanes": lanes_payload,
             }
+
+    @staticmethod
+    def _parse_lane_cursors(raw_lanes: object) -> dict[int, _LaneCursor]:
+        if type(raw_lanes) is not list:
+            raise ValueError("invalid saved lane cursors")
+        expected_keys = {
+            "actor_id", "open_frontier_ref", "last_decision_ref",
+            "last_step_id", "last_episode_id", "last_segment_id",
+            "last_boundary_segment_end", "last_boundary_episode_reset",
+            "last_post_state_policy_version", "segment_step",
+        }
+        lanes: dict[int, _LaneCursor] = {}
+        for entry in raw_lanes:
+            if not isinstance(entry, Mapping) or set(entry.keys()) != expected_keys:
+                raise ValueError("invalid lane cursor entry")
+            actor_id = entry["actor_id"]
+            seg_step = entry["segment_step"]
+            if type(actor_id) is not int or actor_id < 0 or actor_id > int(np.iinfo(np.int32).max):
+                raise ValueError("invalid lane actor_id")
+            if actor_id in lanes:
+                raise ValueError(f"duplicate lane actor_id {actor_id}")
+            if type(seg_step) is not int or seg_step < 0:
+                raise ValueError("invalid lane segment_step")
+            for bkey in ("last_boundary_segment_end", "last_boundary_episode_reset"):
+                if type(entry[bkey]) is not bool:
+                    raise ValueError(f"lane {bkey} must be boolean")
+            if entry["last_boundary_episode_reset"] and not entry["last_boundary_segment_end"]:
+                raise ValueError("last_boundary_episode_reset requires last_boundary_segment_end")
+            for ikey in ("last_step_id", "last_episode_id", "last_segment_id", "last_post_state_policy_version"):
+                val = entry[ikey]
+                if val is not None and (type(val) is not int or val < 0):
+                    raise ValueError(f"lane {ikey} must be a nonnegative int or None")
+
+            def _parse_ref(obj: object, label: str) -> FrameRef | None:
+                if obj is None:
+                    return None
+                if not isinstance(obj, Mapping):
+                    raise ValueError(f"lane {label} must be a mapping or None")
+                try:
+                    return FrameRef(**obj)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"invalid lane {label}: {exc}") from exc
+
+            open_ref = _parse_ref(entry["open_frontier_ref"], "open_frontier_ref")
+            last_ref = _parse_ref(entry["last_decision_ref"], "last_decision_ref")
+            if entry["last_boundary_segment_end"] and open_ref is not None:
+                raise ValueError("segment-ending lane cannot have an open_frontier_ref")
+            lanes[actor_id] = _LaneCursor(
+                actor_id=actor_id,
+                open_frontier_ref=open_ref,
+                last_decision_ref=last_ref,
+                last_step_id=entry["last_step_id"],
+                last_episode_id=entry["last_episode_id"],
+                last_segment_id=entry["last_segment_id"],
+                last_boundary_segment_end=entry["last_boundary_segment_end"],
+                last_boundary_episode_reset=entry["last_boundary_episode_reset"],
+                last_post_state_policy_version=entry["last_post_state_policy_version"],
+                segment_step=seg_step,
+            )
+        return lanes
 
     def load_state_dict(self, state: Mapping) -> None:
         if (not isinstance(state, Mapping)
@@ -474,9 +741,8 @@ class FrameReplayStore:
         if saved_spec != self._spec:
             raise ValueError("incompatible frame replay spec")
 
-        raw_lanes = state["lanes"]
-        if type(raw_lanes) is not list:
-            raise ValueError("invalid saved lane cursors")
+        # Validate lanes strictly BEFORE snapshotting/mutating store and index.
+        lanes = self._parse_lane_cursors(state["lanes"])
 
         with self._store.lock:
             prev_store_state = self._store.state_dict()
@@ -484,31 +750,23 @@ class FrameReplayStore:
             try:
                 self._store.load_state_dict(state["store"])
                 self._index.load_state_dict(state["index"])
-                lanes: dict[int, _LaneCursor] = {}
-                for entry in raw_lanes:
-                    if not isinstance(entry, Mapping):
-                        raise ValueError("invalid lane cursor entry")
-                    open_ref = (
-                        FrameRef(**entry["open_frontier_ref"])
-                        if entry["open_frontier_ref"] is not None else None
-                    )
-                    last_ref = (
-                        FrameRef(**entry["last_decision_ref"])
-                        if entry["last_decision_ref"] is not None else None
-                    )
-                    cursor = _LaneCursor(
-                        actor_id=int(entry["actor_id"]),
-                        open_frontier_ref=open_ref,
-                        last_decision_ref=last_ref,
-                        last_step_id=entry["last_step_id"],
-                        last_episode_id=entry["last_episode_id"],
-                        last_segment_id=entry["last_segment_id"],
-                        last_boundary_segment_end=bool(entry["last_boundary_segment_end"]),
-                        last_boundary_episode_reset=bool(entry["last_boundary_episode_reset"]),
-                        segment_step=int(entry["segment_step"]),
-                    )
-                    lanes[cursor.actor_id] = cursor
-            except Exception:
+                for actor_id, cursor in lanes.items():
+                    if cursor.open_frontier_ref is not None and self._store.is_alive(cursor.open_frontier_ref):
+                        slot = cursor.open_frontier_ref.slot
+                        if (int(self._store._actor_id[slot]) != actor_id
+                                or self._store._is_terminal_frame[slot]
+                                or self._store._has_transition[slot]):
+                            raise ValueError(f"inconsistent open_frontier_ref for actor {actor_id}")
+                        if int(self._index._segment_step[slot]) != cursor.segment_step:
+                            raise ValueError(f"lane segment_step disagrees with index for actor {actor_id}")
+                    if cursor.last_decision_ref is not None and self._store.is_alive(cursor.last_decision_ref):
+                        slot = cursor.last_decision_ref.slot
+                        if (int(self._store._actor_id[slot]) != actor_id
+                                or not self._store._has_transition[slot]
+                                or self._store._is_terminal_frame[slot]
+                                or int(self._store._step_id[slot]) != cursor.last_step_id):
+                            raise ValueError(f"inconsistent last_decision_ref for actor {actor_id}")
+            except BaseException:
                 self._store.load_state_dict(prev_store_state)
                 self._index.load_state_dict(prev_index_state)
                 raise
@@ -534,14 +792,15 @@ class FrameUniformSampler:
             raise ValueError("sample size must be a positive integer")
         retries = replay.spec.max_resample_retries
         last_error: Exception | None = None
+        generator_state = self._generator.clone_state()
 
         for _ in range(retries + 1):
-            generator = self._generator.clone_state()
+            attempt_gen = generator_state.clone_state()
             with replay.store.lock:
                 valid_count = replay.valid_start_count
                 if size > valid_count:
                     raise ValueError("sample size must be no greater than valid sequence starts")
-                positions = torch.randperm(valid_count, generator=generator, device="cpu")[:size].tolist()
+                positions = torch.randperm(valid_count, generator=attempt_gen, device="cpu")[:size].tolist()
                 refs = tuple(replay.index.get_start_ref(pos) for pos in positions)
                 prob = 1.0 / float(valid_count)
             try:
@@ -553,9 +812,9 @@ class FrameUniformSampler:
                 )
             except (OverwriteRaceError, StaleReferenceError) as exc:
                 last_error = exc
-                self._generator = generator
+                generator_state = attempt_gen
                 continue
-            self._generator = generator
+            self._generator = attempt_gen
             return batch
 
         assert last_error is not None

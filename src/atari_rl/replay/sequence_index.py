@@ -101,6 +101,11 @@ class SequenceIndex:
             raise ValueError("start_stride must be a positive integer")
         if type(require_pre_state) is not bool or type(allow_open_tail) is not bool:
             raise ValueError("require_pre_state and allow_open_tail must be booleans")
+        if not require_pre_state and store.spec.states_enabled:
+            raise ValueError(
+                "require_pre_state=False is only supported when cell is None; "
+                "mid-segment recurrent starts require a stored pre_state snapshot"
+            )
         if type(first_sequence_id) is not int or first_sequence_id < 0:
             raise ValueError("first_sequence_id must be a nonnegative integer")
 
@@ -122,6 +127,8 @@ class SequenceIndex:
         self._reasons: list[InvalidReason] = [InvalidReason.UNOCCUPIED] * cap
         self._segment_step = np.full(cap, -1, dtype=np.int64)
         self._flushed_tail_gen = np.full(cap, -1, dtype=np.int64)
+        self._published_gen = np.full(cap, -1, dtype=np.int64)
+        self._published_seq_id = np.full(cap, -1, dtype=np.int64)
 
         self._next_sequence_id = first_sequence_id
         self._published_starts = 0
@@ -221,8 +228,13 @@ class SequenceIndex:
             plan = self._plans[slot]
             if plan is None or self._pos_in_valid[slot] < 0:
                 raise StaleReferenceError(f"start slot {slot} is no longer valid ({self._reasons[slot].value})")
-            if plan.sequence_id != ref.sequence_id or plan.start_ref != ref.start_ref:
-                raise StaleReferenceError(f"sequence_id mismatch at slot {slot}")
+            if (plan.sequence_id != ref.sequence_id
+                    or plan.start_ref != ref.start_ref
+                    or plan.first_obs_ref != ref.first_obs_ref
+                    or plan.context != ref.context
+                    or plan.transition_count != ref.transition_count
+                    or plan.observation_count != ref.observation_count):
+                raise StaleReferenceError(f"sequence plan mismatch at slot {slot}")
             return plan
 
     def _prev_if_alive_unlocked(self, slot: int, *, require_same_segment: bool) -> int | None:
@@ -251,6 +263,21 @@ class SequenceIndex:
             return None
         return n
 
+    def _terminal_if_alive_unlocked(self, slot: int) -> int | None:
+        s = self._store
+        t = int(s._terminal_next_slot[slot])
+        if t < 0:
+            return None
+        if not s._check_alive_tuple_unlocked(
+            t, int(s._terminal_next_gen[slot]), int(s._terminal_next_frame_id[slot])
+        ):
+            return None
+        if (s._episode_id[t] != s._episode_id[slot]
+                or s._segment_id[t] != s._segment_id[slot]
+                or not s._is_terminal_frame[t]):
+            return None
+        return t
+
     def _check_stack_history_unlocked(self, obs_slot: int) -> bool:
         """Verify ``obs_slot`` has either full C-frame history or legitimate boundary padding."""
         s = self._store
@@ -261,14 +288,14 @@ class SequenceIndex:
             if raw_prev < 0:
                 # Padding is permitted only at a true reset boundary.
                 return bool(s._observation_reset[cur])
+            if same_segment and s._observation_reset[cur]:
+                return True
             prev = self._prev_if_alive_unlocked(cur, require_same_segment=same_segment)
             if prev is None:
-                # Distinguish a true segment boundary (linked across life loss) from eviction.
-                if same_segment and s._check_alive_tuple_unlocked(
+                if same_segment and s._observation_reset[cur] and s._check_alive_tuple_unlocked(
                     raw_prev, int(s._prev_gen[cur]), int(s._prev_frame_id[cur])
-                ):
-                    if s._episode_id[raw_prev] == s._episode_id[cur] and s._segment_id[raw_prev] != s._segment_id[cur]:
-                        return True
+                ) and s._episode_id[raw_prev] == s._episode_id[cur] and s._segment_id[raw_prev] != s._segment_id[cur]:
+                    return True
                 return False
             if s._is_terminal_frame[prev]:
                 return False
@@ -300,8 +327,11 @@ class SequenceIndex:
             if raw_prev < 0:
                 return InvalidReason.BROKEN_CHAIN, None
             prev = self._prev_if_alive_unlocked(cur, require_same_segment=True)
-            if prev is None or not s._has_transition[prev] or s._is_terminal_frame[prev]:
+            if (prev is None or not s._has_transition[prev]
+                    or s._is_terminal_frame[prev] or s._segment_end[prev]):
                 return InvalidReason.MISSING_BURN_IN, None
+            if int(s._next_slot[prev]) != cur or int(s._next_gen[prev]) != int(s._generation[cur]):
+                return InvalidReason.BROKEN_CHAIN, None
             if int(s._step_id[prev]) + 1 != int(s._step_id[cur]):
                 return InvalidReason.BROKEN_CHAIN, None
             cur = prev
@@ -327,32 +357,35 @@ class SequenceIndex:
         ended_segment = bool(s._segment_end[fwd_cur])
 
         while True:
-            raw_next = int(s._next_slot[fwd_cur])
-            nxt = self._next_if_alive_unlocked(fwd_cur, require_same_segment=True)
             if ended_segment:
                 if s._terminal_obs_available[fwd_cur]:
-                    if nxt is None or not s._is_terminal_frame[nxt]:
+                    term = self._terminal_if_alive_unlocked(fwd_cur)
+                    if term is None or int(s._prev_slot[term]) != fwd_cur:
                         return InvalidReason.MISSING_LOOKAHEAD, None
+                    if int(s._step_id[term]) != int(s._step_id[fwd_cur]) + 1:
+                        return InvalidReason.BROKEN_CHAIN, None
                     has_terminal_obs = True
                 break
 
+            nxt = self._next_if_alive_unlocked(fwd_cur, require_same_segment=True)
             # Non-ending transition always requires its live successor observation.
             if nxt is None:
-                if raw_next >= 0:
-                    return InvalidReason.MISSING_LOOKAHEAD, None
                 return InvalidReason.MISSING_LOOKAHEAD, None
-            if int(s._step_id[nxt]) != int(s._step_id[fwd_cur]) + 1:
+            if (s._observation_reset[nxt] or s._is_terminal_frame[nxt]
+                    or int(s._prev_slot[nxt]) != fwd_cur
+                    or int(s._prev_gen[nxt]) != int(s._generation[fwd_cur])
+                    or int(s._step_id[nxt]) != int(s._step_id[fwd_cur]) + 1):
                 return InvalidReason.BROKEN_CHAIN, None
 
             if fwd_trans == max_fwd:
                 has_open_tail_obs = not s._has_transition[nxt]
                 break
 
-            if not s._has_transition[nxt] or s._is_terminal_frame[nxt]:
+            if not s._has_transition[nxt]:
                 flushed = self._allow_open_tail or (
                     int(self._flushed_tail_gen[nxt]) == int(s._generation[nxt])
                 )
-                if flushed and not s._is_terminal_frame[nxt]:
+                if flushed:
                     has_open_tail_obs = True
                     break
                 return InvalidReason.MISSING_LOOKAHEAD, None
@@ -365,15 +398,15 @@ class SequenceIndex:
             return InvalidReason.INCOMPLETE_EPISODE, None
 
         total_trans = context + fwd_trans
-        # Every non-ending walk ends on a valid successor observation; segment ends have +1 iff terminal_obs exists.
         if ended_segment:
             total_obs = total_trans + (1 if has_terminal_obs else 0)
         else:
             total_obs = total_trans + 1
 
+        cur_gen = int(s._generation[slot])
         start_ref = FrameRef(
             slot=int(slot),
-            generation=int(s._generation[slot]),
+            generation=cur_gen,
             frame_id=int(s._frame_id[slot]),
             episode_id=int(s._episode_id[slot]),
             segment_id=int(s._segment_id[slot]),
@@ -385,9 +418,8 @@ class SequenceIndex:
             episode_id=int(s._episode_id[first_obs]),
             segment_id=int(s._segment_id[first_obs]),
         )
-        existing = self._plans[slot]
-        if existing is not None and existing.start_ref == start_ref:
-            seq_id = existing.sequence_id
+        if int(self._published_gen[slot]) == cur_gen and int(self._published_seq_id[slot]) >= 0:
+            seq_id = int(self._published_seq_id[slot])
         else:
             seq_id = self._next_sequence_id
         return InvalidReason.VALID, SequenceWindowPlan(
@@ -431,29 +463,43 @@ class SequenceIndex:
             self._plans[slot] = None
             self._remove_valid_unlocked(slot)
             if old_plan is not None:
-                for listener in self._listeners:
+                for listener in list(self._listeners):
                     listener.on_start_removed(slot, old_plan.sequence_id, reason)
             return False
 
         if old_plan is not None and old_plan.start_ref == new_plan.start_ref:
             self._plans[slot] = new_plan
             if new_plan != old_plan:
-                for listener in self._listeners:
+                for listener in list(self._listeners):
                     listener.on_start_updated(slot, new_plan.to_ref())
             return False
 
-        if old_plan is not None:
-            for listener in self._listeners:
-                listener.on_start_removed(slot, old_plan.sequence_id, InvalidReason.UNOCCUPIED)
+        # Re-using the same (slot, generation) after a transient drain/extend does not republish.
+        cur_gen = new_plan.start_ref.generation
+        already_published = (
+            int(self._published_gen[slot]) == cur_gen and int(self._published_seq_id[slot]) >= 0
+        )
+        if not already_published:
+            self._published_gen[slot] = cur_gen
+            self._published_seq_id[slot] = new_plan.sequence_id
+            self._next_sequence_id += 1
+            self._published_starts += 1
+            newly_published = True
+        else:
+            newly_published = False
 
-        # Assign a brand-new monotonic sequence_id for this (slot, generation) occupant.
-        self._next_sequence_id += 1
-        self._published_starts += 1
+        # Commit all index mutations before dispatching listener notifications.
         self._plans[slot] = new_plan
         self._insert_valid_unlocked(slot)
-        for listener in self._listeners:
+        if old_plan is not None:
+            remove_reason = (
+                InvalidReason.UNOCCUPIED if not self._store._occupied[slot] else InvalidReason.NOT_A_DECISION
+            )
+            for listener in list(self._listeners):
+                listener.on_start_removed(slot, old_plan.sequence_id, remove_reason)
+        for listener in list(self._listeners):
             listener.on_start_added(slot, new_plan.to_ref())
-        return True
+        return newly_published
 
     def _collect_neighborhood_unlocked(
         self, root: int, *, backward_hops: int, forward_hops: int,
@@ -481,10 +527,13 @@ class SequenceIndex:
                 cur, depth = q.popleft()
                 if depth >= forward_hops:
                     continue
-                nxt = self._next_if_alive_unlocked(cur, require_same_segment=False)
-                if nxt is not None and nxt not in affected:
-                    affected.add(nxt)
-                    q.append((nxt, depth + 1))
+                for nxt in (
+                    self._next_if_alive_unlocked(cur, require_same_segment=False),
+                    self._terminal_if_alive_unlocked(cur),
+                ):
+                    if nxt is not None and nxt not in affected:
+                        affected.add(nxt)
+                        q.append((nxt, depth + 1))
 
         return affected
 
@@ -505,6 +554,8 @@ class SequenceIndex:
             )
             self._flushed_tail_gen[notice.slot] = -1
             self._segment_step[notice.slot] = -1
+            self._published_gen[notice.slot] = -1
+            self._published_seq_id[notice.slot] = -1
             return affected
 
     def finalize_eviction(self, affected: set[int]) -> int:
@@ -516,8 +567,14 @@ class SequenceIndex:
                     published += 1
         return published
 
-    def notify_slot_updated(self, slot: int, *, segment_step: int | None = None) -> int:
-        """Re-evaluate ``slot`` and all backward-reachable candidates after insert/transition."""
+    def notify_slot_updated(
+        self,
+        slot: int,
+        *,
+        segment_step: int | None = None,
+        forward_hops: int | None = None,
+    ) -> int:
+        """Re-evaluate ``slot`` and dependent neighbors after insert or transition update."""
         published = 0
         with self._store.lock:
             if segment_step is not None:
@@ -530,8 +587,9 @@ class SequenceIndex:
                     if prev is not None and self._segment_step[prev] >= 0:
                         self._segment_step[slot] = int(self._segment_step[prev]) + 1
             max_fwd = self._window.learning + self._window.horizon
+            fwd = (self._window.burn_in + self._stack_size - 1) if forward_hops is None else forward_hops
             affected = self._collect_neighborhood_unlocked(
-                slot, backward_hops=max_fwd, forward_hops=0,
+                slot, backward_hops=max_fwd, forward_hops=fwd,
             )
             for candidate in sorted(affected):
                 if self._refresh_slot_unlocked(candidate):
@@ -565,13 +623,15 @@ class SequenceIndex:
             return result
 
     def index_bytes(self) -> int:
-        """Exact backing bytes for NumPy index arrays."""
+        """Exact backing bytes for NumPy index arrays (excludes Python heap plan objects)."""
         with self._store.lock:
             return int(
                 self._valid_slots.nbytes
                 + self._pos_in_valid.nbytes
                 + self._segment_step.nbytes
                 + self._flushed_tail_gen.nbytes
+                + self._published_gen.nbytes
+                + self._published_seq_id.nbytes
             )
 
     def config_dict(self) -> dict:
@@ -604,20 +664,33 @@ class SequenceIndex:
                 "published_starts": self._published_starts,
                 "segment_step": self._segment_step.copy(),
                 "flushed_tail_gen": self._flushed_tail_gen.copy(),
+                "published_gen": self._published_gen.copy(),
+                "published_seq_id": self._published_seq_id.copy(),
                 "plans": plans_payload,
             }
 
     def load_state_dict(self, state: Mapping) -> None:
         """Restore index metadata and verify exact agreement with the live FrameStore."""
+        expected_keys = {
+            "version", "config", "next_sequence_id", "published_starts",
+            "segment_step", "flushed_tail_gen", "published_gen", "published_seq_id", "plans",
+        }
         if (not isinstance(state, Mapping)
-                or set(state.keys()) != {
-                    "version", "config", "next_sequence_id", "published_starts",
-                    "segment_step", "flushed_tail_gen", "plans",
-                }
+                or set(state.keys()) != expected_keys
                 or type(state["version"]) is not int or state["version"] != self.VERSION):
             raise ValueError("missing or unsupported sequence index version")
-        if state["config"] != self.config_dict():
+        raw_cfg = state["config"]
+        expected_cfg = self.config_dict()
+        if not isinstance(raw_cfg, Mapping) or set(raw_cfg.keys()) != set(expected_cfg.keys()):
             raise ValueError("incompatible sequence index configuration")
+        if not isinstance(raw_cfg["window"], Mapping) or set(raw_cfg["window"].keys()) != set(expected_cfg["window"].keys()):
+            raise ValueError("incompatible sequence index configuration")
+        if (any(type(raw_cfg["window"][k]) is not int or raw_cfg["window"][k] != expected_cfg["window"][k]
+                for k in expected_cfg["window"])
+                or any(type(raw_cfg[k]) is not type(expected_cfg[k]) or raw_cfg[k] != expected_cfg[k]
+                       for k in expected_cfg if k != "window")):
+            raise ValueError("incompatible sequence index configuration")
+
         cap = self._store.capacity_frames
         next_seq = state["next_sequence_id"]
         pub = state["published_starts"]
@@ -625,27 +698,50 @@ class SequenceIndex:
             raise ValueError("invalid sequence index counters")
         seg_step = state["segment_step"]
         flushed = state["flushed_tail_gen"]
-        for label, arr in (("segment_step", seg_step), ("flushed_tail_gen", flushed)):
+        pub_gen = state["published_gen"]
+        pub_seq = state["published_seq_id"]
+        for label, arr in (
+            ("segment_step", seg_step),
+            ("flushed_tail_gen", flushed),
+            ("published_gen", pub_gen),
+            ("published_seq_id", pub_seq),
+        ):
             if not isinstance(arr, np.ndarray) or arr.shape != (cap,) or arr.dtype != np.int64:
                 raise ValueError(f"invalid {label} array in sequence index state")
+            if (arr < -1).any():
+                raise ValueError(f"negative value below -1 in {label}")
         plans_payload = state["plans"]
         if type(plans_payload) is not list:
             raise ValueError("invalid plans list in sequence index state")
+        if pub < len(plans_payload):
+            raise ValueError("published_starts cannot be less than valid plan count")
 
         with self._store.lock:
+            occ = self._store._occupied
+            if (seg_step[~occ] != -1).any() or (flushed[~occ] != -1).any():
+                raise ValueError("unoccupied slot cannot carry segment_step or flushed_tail_gen")
+            if (pub_gen[~occ] != -1).any() or (pub_seq[~occ] != -1).any():
+                raise ValueError("unoccupied slot cannot carry published metadata")
             saved_order: list[int] = []
             saved_ids: dict[int, tuple[int, FrameRef]] = {}
+            seen_seq_ids: set[int] = set()
             for entry in plans_payload:
                 if not isinstance(entry, Mapping) or set(entry.keys()) != {"slot", "sequence_id", "start_ref"}:
                     raise ValueError("invalid saved sequence plan entry")
                 slot = entry["slot"]
                 seq_id = entry["sequence_id"]
+                raw_ref = entry["start_ref"]
                 if type(slot) is not int or not 0 <= slot < cap or type(seq_id) is not int or seq_id < 0:
                     raise ValueError("invalid saved sequence plan slot or sequence_id")
                 if slot in saved_ids:
                     raise ValueError("duplicate saved sequence plan slot")
+                if seq_id in seen_seq_ids:
+                    raise ValueError("duplicate sequence_id in saved sequence index")
+                if not isinstance(raw_ref, Mapping):
+                    raise ValueError("invalid saved sequence start_ref")
                 saved_order.append(slot)
-                saved_ids[slot] = (seq_id, FrameRef(**entry["start_ref"]))
+                seen_seq_ids.add(seq_id)
+                saved_ids[slot] = (seq_id, FrameRef(**raw_ref))
 
             # Stage into temporary arrays before swapping live state.
             old_seg, old_flushed = self._segment_step, self._flushed_tail_gen
@@ -692,5 +788,7 @@ class SequenceIndex:
             self._valid_slots = new_valid
             self._pos_in_valid = new_pos
             self._valid_count = len(saved_order)
+            self._published_gen = pub_gen.copy()
+            self._published_seq_id = pub_seq.copy()
             self._next_sequence_id = next_seq
             self._published_starts = pub
