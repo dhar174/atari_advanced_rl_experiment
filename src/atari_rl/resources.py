@@ -226,6 +226,11 @@ def _array_backing(arrays, seen):
 
 
 def replay_storage(replay):
+    reporter = getattr(replay, "storage_report", None)
+    if callable(reporter):
+        report = reporter()
+        if isinstance(report, Mapping) and report.get("status") == "measured":
+            return dict(report)
     if not isinstance(replay, ReplayBuffer) or not isinstance(replay.observations, np.ndarray):
         return {"status": "unavailable", "reason": "unrecognized SB3 replay layout"}
     shared = replay.optimize_memory_usage

@@ -637,6 +637,14 @@ class FrameReplayStore:
             if self._index.valid_start_count > counters.collected_sequences:
                 raise ValueError("valid sequence starts exceed published starts")
 
+    def memory_report(self):
+        from .accounting import build_memory_report
+        return build_memory_report(self)
+
+    def storage_report(self) -> dict:
+        from .accounting import build_storage_report
+        return build_storage_report(self)
+
     def state_dict(self) -> dict:
         with self._store.lock:
             lanes_payload = []
