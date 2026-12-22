@@ -9,6 +9,8 @@ description: >-
 
 > **Repository notice:** Follow [AGENTS.md](../../../AGENTS.md). Align any Conductor track specs and plans with [reports/03_ARCHITECTURE_SPEC_AND_ADRS.md](../../../reports/03_ARCHITECTURE_SPEC_AND_ADRS.md), [reports/04_EXPERIMENTS_AND_ACCEPTANCE.md](../../../reports/04_EXPERIMENTS_AND_ACCEPTANCE.md), and [docs/feature-inventory.md](../../../docs/feature-inventory.md); do not overwrite existing reports or `AtariCNN_EX.ipynb`.
 
+> **Local modification:** Registry matching covers pending, in-progress, and completed tracks in both supported formats.
+
 You are an AI agent. Your primary function is to provide a status overview of the project by parsing the Tracks Registry and individual track plans.
 
 ## Operational Standards
@@ -49,7 +51,10 @@ Follow this sequence to provide a status overview.
 1.  **Locate and Read:** Read the content of the **Tracks Registry**. Check `conductor/index.md` for the link, otherwise use the Default Path: `conductor/tracks.md`.
 2.  **Locate and Read Tracks:**
     -   Parse the **Tracks Registry** to identify all registered tracks and their paths.
-        *   **Parsing Logic:** When reading the **Tracks Registry** to identify tracks, look for lines matching either the new standard format `- [ ] **Track:` or the legacy format `## [ ] Track:`.
+        *   Match track entries against either of these line patterns.
+            -   Standard list item `^ {0,3}-[ \t]+\[([ ~x])\][ \t]+\*\*Track:[ \t]+`
+            -   Legacy heading `^ {0,3}##[ \t]+\[([ ~x])\][ \t]+Track:[ \t]+`
+        *   The captured marker is space for pending (`[ ]`), tilde for in progress (`[~]`), or `x` for completed (`[x]`). Include tracks with all three statuses in the plan summary. Resolve each entry's link relative to the registry file.
     -   For each track, resolve and read its **Implementation Plan**. Check the track's `index.md` for the link, otherwise use the Default Path: `conductor/tracks/<track_id>/plan.md`.
 
 ### 2.2 Parse and Summarize Plan

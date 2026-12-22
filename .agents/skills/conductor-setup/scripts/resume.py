@@ -1,30 +1,16 @@
-"""Determines the next unblocked setup step in the Conductor workflow."""
+"""Determines the next unblocked setup step in the Conductor workflow.
+
+Modified for this repository to validate the full setup scaffold.
+"""
 
 import json
-import os
 import sys
+from pathlib import Path
 
 
 def determine_resumption():
   """Checks existing setup artifacts and returns the next unblocked step."""
-  conductor_dir = "conductor"
-  files = [
-      "product.md",
-      "product-guidelines.md",
-      "tech-stack.md",
-      "code_styleguides",
-      "workflow.md",
-  ]
-
-  checklist = {}
-  for filename in files:
-    path = os.path.join(conductor_dir, filename)
-    checklist[filename] = os.path.exists(path)
-
-  setup_complete = os.path.exists(os.path.join(conductor_dir, "index.md"))
-
-  next_step = None
-
+  conductor_dir = Path("conductor")
   chain = [
       ("product.md", "Product Definition"),
       ("product-guidelines.md", "Product Guidelines"),
@@ -33,6 +19,14 @@ def determine_resumption():
       ("workflow.md", "Workflow Configuration"),
   ]
 
+  checklist = {}
+  for filename, _ in chain:
+    path = conductor_dir / filename
+    checklist[filename] = (
+        path.is_dir() if filename == "code_styleguides" else path.is_file()
+    )
+
+  next_step = None
   for filename, step_name in chain:
     if not checklist[filename]:
       next_step = {
@@ -41,8 +35,11 @@ def determine_resumption():
       }
       break
 
+  if next_step is None and not (conductor_dir / "index.md").is_file():
+    next_step = {"step": "Index Generation", "file": "index.md"}
+
   return {
-      "setup_complete": setup_complete,
+      "setup_complete": next_step is None,
       "checklist": checklist,
       "next_step": next_step,
   }
