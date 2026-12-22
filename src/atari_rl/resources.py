@@ -229,7 +229,7 @@ def replay_storage(replay):
     reporter = getattr(replay, "storage_report", None)
     if callable(reporter):
         report = reporter()
-        if isinstance(report, Mapping) and report.get("status") == "measured":
+        if isinstance(report, Mapping):
             return dict(report)
     if not isinstance(replay, ReplayBuffer) or not isinstance(replay.observations, np.ndarray):
         return {"status": "unavailable", "reason": "unrecognized SB3 replay layout"}
