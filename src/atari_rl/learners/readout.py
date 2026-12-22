@@ -12,6 +12,7 @@ from torch import Tensor
 from ..models.state import State, snapshot_state, state_parts, validate_state_like
 if TYPE_CHECKING:
     from ..recurrent_replay_store import RecurrentReplayBatch
+    from ..replay.materializer import FrameReplayBatch
 
 
 class _Stream(Protocol):
@@ -167,7 +168,7 @@ def unroll_recurrent(
 
 def readout_replay(
     model: _Stream,
-    batch: RecurrentReplayBatch,
+    batch: RecurrentReplayBatch | FrameReplayBatch,
     *,
     seed: State | None = None,
     trace: _Trace | None = None,

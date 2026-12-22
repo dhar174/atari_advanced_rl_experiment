@@ -13,6 +13,7 @@ from .readout import _Stream, _check_mask, _needs_seed, _start, _unroll, _valida
 
 if TYPE_CHECKING:
     from ..recurrent_replay_store import RecurrentReplayBatch
+    from ..replay.materializer import FrameReplayBatch
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -34,7 +35,7 @@ class ChronologyBatch:
     truncated: Tensor | None = None
 
     @classmethod
-    def from_replay(cls, batch: RecurrentReplayBatch) -> ChronologyBatch:
+    def from_replay(cls, batch: RecurrentReplayBatch | FrameReplayBatch) -> ChronologyBatch:
         """Project replay's fixed learning slots and observed endpoint eligibility.
 
         A later target policy applies terminal/truncation rules to these flags.
