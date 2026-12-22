@@ -1,0 +1,4 @@
+{
+  "name": "conductor",
+  "description": "Conductor Antigravity UX adapter rule (ask_question modals). Skills live in .agents/skills/conductor-* for Antigravity and Gemini CLI parity."
+}
