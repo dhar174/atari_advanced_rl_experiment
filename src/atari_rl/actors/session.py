@@ -36,6 +36,7 @@ class RecurrentActorSession:
         initial_state: Callable[[int], State],
         forward: Callable[[Tensor, State], tuple[Tensor, State]],
         starting_episode: int = 0,
+        autocast_dtype: torch.dtype | None = None,
     ):
         ids = tuple(actor_ids)
         if (not ids or any(type(actor_id) is not int or actor_id < 0 for actor_id in ids)
@@ -47,6 +48,7 @@ class RecurrentActorSession:
         self._env = env
         self._initial_state = initial_state
         self._forward = forward
+        self._autocast_dtype = autocast_dtype
         self._active: tuple[np.ndarray, State] | None = None
 
     @property
@@ -105,7 +107,8 @@ class RecurrentActorSession:
                 with torch.no_grad():
                     initial = self._initial_state(len(self._lanes))
                 carry = records[0].post_state
-                validate_state_like(initial, carry, batch_size=len(self._lanes), name="reset state")
+                validate_state_like(initial, carry, batch_size=len(self._lanes), name="reset state",
+                                    autocast_dtype=self._autocast_dtype)
                 carry_dtype = state_parts(carry)[0].dtype
                 reset_indices = set(resets)
                 reset_state = merge_lanes(tuple(
@@ -121,7 +124,7 @@ class RecurrentActorSession:
             next_obs, next_state = collect_step(
                 observations=observations, state=state, lanes=self._lanes,
                 forward=self._forward, select_actions=select_actions,
-                step_environment=step, append_steps=publish,
+                step_environment=step, append_steps=publish, autocast_dtype=self._autocast_dtype,
             )
         finally:
             if not attempted_step:

@@ -162,7 +162,8 @@ class RecurrentLearner(Generic[Item, Sample]):
         self._actor_collection = _ActorCollection(
             actor, select_actions,
             ReplayWindowAssembler(self.replay.spec.window, actor.actor_ids,
-                                  first_sequence_id=self.counters.collected_sequences),
+                                  first_sequence_id=self.counters.collected_sequences,
+                                  pre_state_dtype=self.replay.spec.pre_state_dtype),
         )
 
     def _publish_actor_rows(self, rows: tuple[RecurrentReplayRow, ...], decisions: int) -> None:

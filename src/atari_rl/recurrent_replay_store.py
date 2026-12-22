@@ -53,6 +53,10 @@ class RecurrentReplaySpec:
                 or self.state_dtype not in _STATE_DTYPES):
             raise ValueError("unsupported recurrent state cell or dtype")
 
+    @property
+    def pre_state_dtype(self) -> torch.dtype:
+        return _STATE_DTYPES[self.state_dtype]
+
     def check_row(self, row: RecurrentReplayRow) -> None:
         if row.window != self.window:
             raise ValueError("row window disagrees with the recurrent replay spec")
@@ -63,7 +67,7 @@ class RecurrentReplaySpec:
         if (row.actions[row.transition_valid] >= self.actions).any():
             raise ValueError("a real action is outside the recurrent replay spec")
         state_parts(row.pre_state, name="replay pre-state", shape=(self.layers, 1, self.hidden),
-                    lstm=self.cell == "LSTM", dtypes=(_STATE_DTYPES[self.state_dtype],))
+                    lstm=self.cell == "LSTM", dtypes=(self.pre_state_dtype,))
 
 
 def _owned_row(row: RecurrentReplayRow) -> RecurrentReplayRow:

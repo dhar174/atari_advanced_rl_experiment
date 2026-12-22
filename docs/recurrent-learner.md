@@ -238,6 +238,10 @@ For segment-local collection, construct the learner with a
 `RecurrentReplayStore` and `RecurrentUniformSampler` and attach a
 `RecurrentActorSession` with `attach_actor_collection(actor, select_actions)`.
 Give the session the online model's forward and initial-state functions.
+For autocast around collection, state validation uses the active context.
+When the forward callback opens and closes its own autocast context, pass
+its dtype as the session's `autocast_dtype`. The callback controls the
+computation's precision.
 `collect(n)` takes `n` vector ticks in this mode. A successful tick counts one
 decision per lane, and the collected sequence counter advances by the number
 of rows the FIFO accepted. Sampling counts real transition slots, including
@@ -247,7 +251,10 @@ have separate counters. Update readiness still uses published sequences.
 Each row has `T = burn_in + learning + horizon - 1` transition slots and
 `T + 1` observation slots. Boundary flushes preserve the final observation
 when available, and resets start a new segment. Padding has its own validity
-mask. The FIFO and sampler keep the row metadata and canonical pre-state.
+mask. Published rows own a CPU copy of the starting pre-state in the FIFO's
+configured dtype. The actor keeps its live carry in the computation dtype.
+When explicitly using a sampled pre-state to seed a readout, pass it in the
+readout model's state dtype.
 
 Call `drain_collection()` before checkpointing to publish short tails. The
 learner's existing checkpoint hook saves the versioned FIFO and private
