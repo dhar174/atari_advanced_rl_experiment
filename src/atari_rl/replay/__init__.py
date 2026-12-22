@@ -25,6 +25,13 @@ from .refs import FrameRef, OverwriteRaceError, SequenceStartRef, StaleReference
 from .frame_store import CAPACITY_UNIT, EvictionNotice, FrameStore, FrameStoreSpec, SlotView
 
 if TYPE_CHECKING:
+    from .accounting import (
+        FrameReplayMemoryReport,
+        build_memory_report,
+        build_storage_report,
+        estimate_frame_store_bytes,
+        estimate_materialized_sequence_bytes,
+    )
     from .frame_replay import FrameReplaySpec, FrameReplayStore, FrameUniformSampler
     from .materializer import FrameReplayBatch, SequenceMaterializer, StackPadMode, StagingPool
     from .sequence_index import (
@@ -37,6 +44,11 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS = {
+    "FrameReplayMemoryReport": ".accounting",
+    "build_memory_report": ".accounting",
+    "build_storage_report": ".accounting",
+    "estimate_frame_store_bytes": ".accounting",
+    "estimate_materialized_sequence_bytes": ".accounting",
     "FrameReplaySpec": ".frame_replay",
     "FrameReplayStore": ".frame_replay",
     "FrameUniformSampler": ".frame_replay",
@@ -71,6 +83,7 @@ __all__ = [
     "EvictionNotice",
     "FrameRef",
     "FrameReplayBatch",
+    "FrameReplayMemoryReport",
     "FrameReplaySpec",
     "FrameReplayStore",
     "FrameStore",
@@ -96,4 +109,8 @@ __all__ = [
     "StaleReferenceError",
     "Stateful",
     "UniformSampler",
+    "build_memory_report",
+    "build_storage_report",
+    "estimate_frame_store_bytes",
+    "estimate_materialized_sequence_bytes",
 ]
