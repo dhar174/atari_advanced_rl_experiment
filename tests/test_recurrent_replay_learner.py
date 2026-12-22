@@ -1,5 +1,6 @@
 """Native learner replay integration and separate-process CPU recovery for #37."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 import json
@@ -19,6 +20,7 @@ from atari_rl.learners import RecurrentLearner
 from atari_rl.learners.recurrent_learner import Schedule
 from atari_rl.models.config import MemoryConfig
 from atari_rl.models.memory import MemoryCore
+from atari_rl.models.state import snapshot_state
 from atari_rl.recurrent_replay import ReplayWindow
 from atari_rl.recurrent_replay_store import RecurrentReplaySpec, RecurrentReplayStore, RecurrentUniformSampler
 from recurrent_smoke import assert_equal
@@ -45,17 +47,17 @@ class Model(nn.Module):
         return self.diagnostic(observations.float() / 255)
 
 
-def build(cell):
+def build(cell, *, window=WINDOW, capacity=3, state_dtype="float32"):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(87)
         online = Model(cell)
     return RecurrentLearner(
         model_spec={"model": "replay-contract-fixture", "version": 1},
-        config={"cell": cell, "replay": asdict(WINDOW)}, online=online, target=deepcopy(online),
+        config={"cell": cell, "replay": asdict(window)}, online=online, target=deepcopy(online),
         optimizer=torch.optim.Adam(online.parameters(), lr=0.01), batch_size=3, schedule=Schedule(1, 1),
         replay=RecurrentReplayStore(RecurrentReplaySpec(
-            capacity=3, window=WINDOW, observation_shape=(1,), observation_dtype="uint8",
-            actions=2, cell=cell, layers=2, hidden=5,
+            capacity=capacity, window=window, observation_shape=(1,), observation_dtype="uint8",
+            actions=2, cell=cell, layers=2, hidden=5, state_dtype=state_dtype,
         )),
         sampler=RecurrentUniformSampler(31), evaluator=lambda model, count: float(count),
         targets=lambda target, batch: target.diagnostic_values(batch) + batch.rewards[batch.learning_mask].unsqueeze(1),
@@ -169,6 +171,78 @@ def test_fresh_process_replay_and_sampler_recovery(tmp_path, cell):
         assert result.pop("phase") == phase
         results.append(result)
     assert results[0] == results[1]
+
+
+@pytest.mark.parametrize(
+    ("autocast_scope", "state_dtype"),
+    [("collection", "float32"), ("collection", "bfloat16"),
+     ("forward", "float32"), ("forward", "bfloat16"), ("off", "float32")],
+)
+def test_native_replay_accepts_actor_carry_across_autocast_and_lane_reset(autocast_scope, state_dtype):
+    def build_learner():
+        return build("LSTM", window=ReplayWindow(burn_in=0, learning=1, horizon=1),
+                     capacity=6, state_dtype=state_dtype)
+
+    learner = build_learner()
+    model = learner.online
+    model.memory.h0.fill_(0.25)
+    model.memory.c0.fill_(0.5)
+    initial = model.memory.initial_state(2)
+    pre_states, post_states = [], []
+
+    def autocast_if(scope):
+        return torch.autocast("cpu", dtype=torch.bfloat16) if autocast_scope == scope else nullcontext()
+
+    def forward(observations, state):
+        pre_states.append(snapshot_state(state))
+        with autocast_if("forward"):
+            features = model.diagnostic(observations.float() / 255).unsqueeze(1)
+            values, carry = model.memory(features, state)
+            scores = model.policy(values[:, 0])
+        post_states.append(snapshot_state(carry))
+        return scores, carry
+
+    lanes = [ScriptedEnv((80, False, False, 3), (81, True, False, 0)), ScriptedEnv()]
+    vector = DummyVecEnv([lambda lane=lane: wrap(lane) for lane in lanes])
+    try:
+        actor_options = {"autocast_dtype": torch.bfloat16} if autocast_scope == "forward" else {}
+        session = RecurrentActorSession(
+            SB3VecEnvAdapter(vector, require_native_boundaries=True), (0, 1),
+            initial_state=model.memory.initial_state, forward=forward, **actor_options,
+        )
+        session.reset()
+        choices = (BehaviorChoice("greedy"),) * 2
+        rng = np.random.default_rng(13)
+        learner.attach_actor_collection(session, lambda scores: select_behavior(scores, choices, rng=rng))
+        with autocast_if("collection"):
+            assert learner.collect(3) == 6
+    finally:
+        vector.close()
+
+    live_dtype = torch.float32 if autocast_scope == "off" else torch.bfloat16
+    assert all(part.dtype == torch.float32 for part in pre_states[0])
+    assert all(part.dtype == live_dtype for state in post_states for part in state)
+    for continuing, reset_template, before in zip(post_states[1], initial, pre_states[2], strict=True):
+        torch.testing.assert_close(before[:, :1], reset_template[:, :1].to(live_dtype), rtol=0, atol=0)
+        assert not torch.equal(before[:, :1], continuing[:, :1])
+        torch.testing.assert_close(before[:, 1:], continuing[:, 1:], rtol=0, atol=0)
+
+    storage_dtype = getattr(torch, state_dtype)
+    assert learner.counters.collected_sequences == learner.counters.real_agent_decisions == len(learner.replay) == 6
+    for index in range(len(learner.replay)):
+        row = learner.replay[index]
+        lane, step = row.actor_id, row.start_step_id
+        assert row.reset[0].item() == (step == 0 or (step, lane) == (2, 0))
+        assert row.terminated[0].item() == ((step, lane) == (1, 0))
+        for part, expected in zip(row.pre_state, pre_states[step], strict=True):
+            torch.testing.assert_close(part, expected[:, lane:lane + 1].to(storage_dtype), rtol=0, atol=0)
+
+    state = learner.state_dict()
+    restored = RecurrentLearner.load_state_dict(state, build=build_learner)
+    assert_equal(restored.state_dict(), state)
+    batch = learner.sample_batch()
+    assert all(part.dtype == storage_dtype for part in batch.pre_state)
+    assert_equal(asdict(restored.sample_batch()), asdict(batch))
 
 
 def test_rejected_publication_preserves_counters_fifo_and_pending_context(monkeypatch):

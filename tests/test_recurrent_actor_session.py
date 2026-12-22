@@ -114,6 +114,11 @@ def test_state_dtype_transition_requires_matching_autocast_context():
     carry = tuple(part.bfloat16() for part in initial)
     with pytest.raises(ValueError, match="dtype"):
         validate_state_like(carry, initial, batch_size=1)
+    validate_state_like(carry, initial, batch_size=1, autocast_dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="dtype"):
+        validate_state_like(carry, initial, batch_size=1, autocast_dtype=torch.float16)
+    with pytest.raises(ValueError, match="LSTM tensors must share"):
+        validate_state_like((carry[0], initial[1]), initial, batch_size=1, autocast_dtype=torch.bfloat16)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         validate_state_like(carry, initial, batch_size=1)
         validate_state_like(initial, carry, batch_size=1)

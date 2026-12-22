@@ -107,13 +107,15 @@ def collect_step(
     select_actions: Callable[[Tensor], tuple[np.ndarray, Sequence[Mapping[str, object]]]],
     step_environment: Callable[[np.ndarray], VectorStep],
     append_steps: Callable[[tuple[ActorStep, ...]], None],
+    autocast_dtype: torch.dtype | None = None,
 ) -> tuple[np.ndarray, State]:
     """Run one forward, selection, environment step and batch append in lane order.
 
     The synchronous forward receives copies on the input state's device, with
     observation dtype preserved. The synchronous sink receives the whole batch
     in one call. The returned observations and post-state are independently
-    owned. The caller applies boundary resets and advances lane IDs.
+    owned. The caller applies boundary resets and advances lane IDs. Declare
+    autocast_dtype if the forward callback owns its autocast context.
 
     Exceptions propagate. If the environment step raises, its output is
     invalid, or the sink raises, the environment may have advanced. The caller
@@ -136,7 +138,8 @@ def collect_step(
     with torch.no_grad():
         observation_tensor = torch.as_tensor(observations.copy(), device=pre_parts[0].device)
         scores, post_state = forward(observation_tensor, snapshot_state(state))
-        validate_state_like(post_state, state, batch_size=lane_count, name="post-state")
+        validate_state_like(post_state, state, batch_size=lane_count, name="post-state",
+                            autocast_dtype=autocast_dtype)
         if not isinstance(scores, Tensor) or scores.ndim == 0 or scores.shape[0] != lane_count:
             raise ValueError("forward scores must have one leading entry per actor lane")
         next_state = snapshot_state(post_state)

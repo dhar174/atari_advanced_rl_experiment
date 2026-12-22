@@ -201,6 +201,7 @@ def _validate_replay_step(
 
 def build_replay_row(
     steps: Sequence[ActorStep], *, window: ReplayWindow, context: int, sequence_id: int,
+    pre_state_dtype: torch.dtype | None = None,
 ) -> RecurrentReplayRow:
     """Materialize one aligned window selected by the collection owner."""
     if type(context) is not int or not 0 <= context <= window.burn_in:
@@ -252,7 +253,8 @@ def build_replay_row(
 
     result = RecurrentReplayRow(
         window=window, sequence_id=sequence_id, actor_id=first.actor_id, episode_id=first.episode_id,
-        segment_id=first.segment_id, start_step_id=first.step_id, pre_state=snapshot_state(first.pre_state, cpu=True),
+        segment_id=first.segment_id, start_step_id=first.step_id,
+        pre_state=snapshot_state(first.pre_state, cpu=True, dtype=pre_state_dtype),
         behavior=tuple(behavior), observations=torch.from_numpy(values),
         actions=padded([step.action for step in steps], dtype=torch.long),
         rewards=padded([step.reward for step in steps], dtype=torch.float32),

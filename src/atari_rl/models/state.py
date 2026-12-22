@@ -41,17 +41,22 @@ def state_parts(
 
 
 def validate_state_like(
-    state: State, template: State, *, batch_size: int, name: str = "state", allow_autocast: bool = True,
+    state: State, template: State, *, batch_size: int, name: str = "state",
+    allow_autocast: bool = True, autocast_dtype: torch.dtype | None = None,
 ) -> None:
-    """Allow FP32 and the active autocast dtype to exchange carry on the same device."""
+    """Allow FP32 and the declared or active autocast dtype to exchange carry."""
     parts = state_parts(template, name="reference state")
     reference = parts[0]
     layers, _, hidden = reference.shape
     device_type = reference.device.type
     dtypes = (reference.dtype,)
-    if (allow_autocast and torch.amp.autocast_mode.is_autocast_available(device_type)
-            and torch.is_autocast_enabled(device_type)):
-        autocast_dtypes = (torch.float32, torch.get_autocast_dtype(device_type))
+    if allow_autocast:
+        if autocast_dtype is not None and autocast_dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("expected float16 or bfloat16 autocast dtype")
+        if (autocast_dtype is None and torch.amp.autocast_mode.is_autocast_available(device_type)
+                and torch.is_autocast_enabled(device_type)):
+            autocast_dtype = torch.get_autocast_dtype(device_type)
+        autocast_dtypes = (torch.float32, autocast_dtype) if autocast_dtype is not None else dtypes
         if reference.dtype in autocast_dtypes:
             dtypes = autocast_dtypes
     state_parts(state, name=name, shape=(layers, batch_size, hidden),

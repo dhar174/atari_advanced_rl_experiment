@@ -65,7 +65,10 @@ class ReplayWindowAssembler:
     old segment. Only this assembler's state is committed by append_tick.
     """
 
-    def __init__(self, window: ReplayWindow, actor_ids: Sequence[int], *, first_sequence_id: int = 0):
+    def __init__(
+        self, window: ReplayWindow, actor_ids: Sequence[int], *,
+        first_sequence_id: int = 0, pre_state_dtype: torch.dtype | None = None,
+    ):
         ids = tuple(actor_ids)
         if (not ids or any(type(actor) is not int or actor < 0 for actor in ids)
                 or len(ids) != len(set(ids))):
@@ -73,6 +76,7 @@ class ReplayWindowAssembler:
         if type(first_sequence_id) is not int or first_sequence_id < 0:
             raise ValueError("first_sequence_id must be a nonnegative integer")
         self._window = window
+        self._pre_state_dtype = pre_state_dtype
         self._actor_ids = ids
         self._lanes = tuple(_LaneBuffer() for _ in ids)
         self._next_sequence_id = first_sequence_id
@@ -83,7 +87,8 @@ class ReplayWindowAssembler:
         pending = len(steps) - context
         while pending and (flush or pending >= full):
             row = build_replay_row(steps, window=self._window, context=context,
-                                   sequence_id=self._next_sequence_id + len(rows))
+                                   sequence_id=self._next_sequence_id + len(rows),
+                                   pre_state_dtype=self._pre_state_dtype)
             rows.append(row)
             consumed = context + min(pending, self._window.learning)
             context = min(consumed, self._window.burn_in)
