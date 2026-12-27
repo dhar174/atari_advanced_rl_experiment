@@ -289,8 +289,8 @@ def test_storage_bytes_breakdown_matches_backing_arrays() -> None:
     assert bytes_map["bootstrap_behavior_metadata_bytes"] == 16 * (2 + 4 + 8 + 8 + 3)
     expected_state = 16 * (1 + 4 + 8) + 2 * (16 * 1 * 5 * 4)
     assert bytes_map["recurrent_state_bytes"] == expected_state
-    # 11 bools (11) + 4 int32 (16) + 12 int64 (96) + 1 float32 reward (4) = 127 bytes/slot
-    assert bytes_map["transition_metadata_bytes"] == 16 * (11 + 16 + 96 + 4)
+    # 11 bools (11) + 4 int32 (16) + 12 int64 (96) + 1 float32 reward (4) + write identity (16) + decision ID (8)
+    assert bytes_map["transition_metadata_bytes"] == 16 * (11 + 16 + 96 + 4 + 16 + 8)
 
 
 def test_frame_store_terminal_and_cross_segment_links_and_overflow_guards() -> None:
@@ -451,3 +451,37 @@ def test_frame_store_state_dict_roundtrip_and_tamper_rejection() -> None:
     bad_dense["state"]["state_pool_index"][0] = 1
     with pytest.raises(ValueError, match="state_pool_index"):
         dense.load_state_dict(bad_dense)
+
+
+def test_checkpoint_history_rejects_foreign_equal_counters_and_divergent_writes():
+    spec = FrameStoreSpec(capacity_frames=4, frame_shape=(2, 2), actions=2)
+    a, b = FrameStore(spec), FrameStore(spec)
+
+    def insert(store, pixel):
+        return store.append_frame(_frame(pixel, (2, 2)), actor_id=0, episode_id=0,
+                                  segment_id=0, step_id=store.total_inserted)[0]
+
+    old = insert(a, 10)
+    saved = a.state_dict()
+    insert(b, 20)
+    a.load_state_dict(b.state_dict())
+    with pytest.raises(StaleReferenceError):
+        a.resolve_frame(old)
+    a.load_state_dict(saved)
+    assert a.is_alive(old)
+    abandoned = insert(a, 30)
+    a.load_state_dict(saved)
+    insert(a, 40)
+    assert not a.is_alive(abandoned)
+
+
+def test_actor_scoped_history_counts_decisions_without_terminal_pixels():
+    s = FrameStore(FrameStoreSpec(capacity_frames=6, frame_shape=(2, 2), actions=2))
+    for actor in (0, 1):
+        ref, _ = s.append_frame(_frame(1, (2, 2)), actor_id=actor, episode_id=0,
+                                segment_id=0, step_id=0, observation_reset=True)
+        s.attach_transition(ref, action=0, reward=0., boundary=_terminal_boundary(), terminal_obs_available=True)
+        s.append_frame(_frame(2, (2, 2)), actor_id=actor, episode_id=0, segment_id=0,
+                       step_id=1, prev_ref=ref, is_terminal_frame=True)
+    span = s.history_span()
+    assert (span["retained_episodes"], span["retained_decision_span"]) == (2, 2)
