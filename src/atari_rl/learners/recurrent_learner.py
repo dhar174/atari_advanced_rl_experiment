@@ -1,6 +1,6 @@
 """Own the lifecycle. Inject collection, replay, and all target/loss semantics."""
 from collections.abc import Callable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import math
 from typing import Generic, Literal, TypeVar
@@ -11,9 +11,11 @@ from torch import Tensor, nn
 from ..actors.session import ActionSelector, RecurrentActorSession
 from ..counters import sequence_positions
 from ..recurrent_replay import RecurrentReplayRow
-from ..recurrent_replay_store import RecurrentReplayBatch, RecurrentReplayStore
+from ..recurrent_replay_store import RecurrentReplayBatch, RecurrentReplayStore, RecurrentUniformSampler
 from ..replay import Batch, Replay, Sampler
 from ..replay_windows import ReplayWindowAssembler
+from .replay_history import PreparedRecurrentBatch, ReplayReadiness
+from .targets import RecurrentAlignment, build_recurrent_alignment
 
 
 Item = TypeVar("Item")
@@ -127,14 +129,22 @@ class RecurrentLearner(Generic[Item, Sample]):
         optimizer: torch.optim.Optimizer, replay: Replay[Item], sampler: Sampler[Item, Sample],
         batch_size: int, schedule: Schedule,
         collector: Callable[[nn.Module, int], tuple[Item, int]] | None = None,
-        evaluator: Callable[[nn.Module, int], float], targets: Callable[[nn.Module, Sample], Tensor],
-        loss: Callable[[nn.Module, Sample, Tensor], Tensor],
+        evaluator: Callable[[nn.Module, int], float], targets: Callable[[nn.Module, Sample], Tensor] | None = None,
+        loss: Callable[[nn.Module, Sample, Tensor], Tensor] | None = None,
+        chronology_objective: Callable[[PreparedRecurrentBatch, RecurrentAlignment], Tensor] | None = None,
         metrics: Callable[[str, dict[str, float]], None] | None = None,
         gradient_policy: Literal["dense", "active"] = "active",
     ):
         _check_ownership(online, target, optimizer)
         if isinstance(replay, RecurrentReplayStore) != (collector is None):
             raise ValueError("use actor collection with native recurrent replay, or supply a fixed-row collector")
+        legacy = callable(targets) and callable(loss) and chronology_objective is None
+        chronology = callable(chronology_objective) and targets is None and loss is None
+        if not (legacy or chronology):
+            raise ValueError("choose either targets and loss or one chronology objective")
+        if chronology and (not isinstance(replay, RecurrentReplayStore)
+                           or not isinstance(sampler, RecurrentUniformSampler)):
+            raise ValueError("chronology updates require native recurrent FIFO and uniform sampler")
         for name, value in (("batch_size", batch_size), ("learning_starts", schedule.learning_starts),
                             ("update_interval", schedule.update_interval)):
             if type(value) is not int or value < 1:
@@ -148,6 +158,7 @@ class RecurrentLearner(Generic[Item, Sample]):
         self.batch_size, self.schedule, self.counters = batch_size, schedule, Counters()
         self.collector, self.evaluator = collector, evaluator
         self.targets, self.loss, self.metrics = targets, loss, metrics
+        self.chronology_objective = chronology_objective
 
     def attach_actor_collection(self, actor: RecurrentActorSession, select_actions: ActionSelector) -> None:
         """Attach a fresh actor session using identities for this environment session.
@@ -216,11 +227,21 @@ class RecurrentLearner(Generic[Item, Sample]):
         return decisions
 
     def can_update(self) -> bool:
-        return (len(self.replay) >= self.batch_size
-                and self.schedule.due(self.counters.collected_sequences))
+        if not self.schedule.due(self.counters.collected_sequences):
+            return False
+        if self.chronology_objective is not None:
+            return self.chronology_readiness().ready
+        return len(self.replay) >= self.batch_size
 
-    def _validate(self, batch: Sample) -> tuple[int, int]:
-        batch.validate()
+    def chronology_readiness(self) -> ReplayReadiness:
+        """Inspect the current FIFO's eligible rows without changing sampler state."""
+        if self.chronology_objective is None:
+            raise RuntimeError("chronology readiness requires the chronology update contract")
+        return self.sampler.chronology_readiness(self.replay, self.batch_size)
+
+    def _validate(self, batch: Sample, *, already_validated: bool = False) -> tuple[int, int]:
+        if not already_validated:
+            batch.validate()
         if batch.learning_mask.ndim != 2 or batch.learning_mask.shape[0] != self.batch_size:
             raise ValueError("expected [batch_size, time] masks")
         valid, burn = sequence_positions(batch.learning_mask, batch.burn_in_mask)
@@ -230,12 +251,20 @@ class RecurrentLearner(Generic[Item, Sample]):
 
     def sample_batch(self) -> Sample:
         """Account for successful sampling separately from completed updates."""
-        if not self.can_update():
+        if self.chronology_objective is not None:
+            if not self.schedule.due(self.counters.collected_sequences):
+                raise RuntimeError("replay or update schedule is not ready")
+            # This draw rechecks eligibility on the same snapshot it materializes.
+            batch = self.sampler.sample_chronology(self.replay, self.batch_size)
+            valid, burn = self._validate(batch, already_validated=True)
+            transitions = int(batch.raw.transition_valid.sum())
+        elif not self.can_update():
             raise RuntimeError("replay or update schedule is not ready")
-        batch = self.sampler.sample(self.replay, self.batch_size)
-        valid, burn = self._validate(batch)
-        transitions = (int(batch.transition_valid.sum()) if isinstance(batch, RecurrentReplayBatch)
-                       else batch.learning_mask.numel())
+        else:
+            batch = self.sampler.sample(self.replay, self.batch_size)
+            valid, burn = self._validate(batch)
+            transitions = (int(batch.transition_valid.sum()) if isinstance(batch, RecurrentReplayBatch)
+                           else batch.learning_mask.numel())
         self.counters.sampled_transitions += transitions
         self.counters.sampled_valid_learning_positions += valid
         self.counters.burn_in_positions += burn
@@ -243,14 +272,33 @@ class RecurrentLearner(Generic[Item, Sample]):
 
     def update(self, batch: Sample) -> float:
         """Perform one scheduled step. Return the detached scalar loss."""
-        if not self.can_update():
+        chronology = self.chronology_objective is not None
+        if (chronology and not isinstance(batch, PreparedRecurrentBatch)
+                or not chronology and isinstance(batch, PreparedRecurrentBatch)):
+            raise ValueError("batch type disagrees with the learner update contract")
+        ready = (self.schedule.due(self.counters.collected_sequences) if chronology else self.can_update())
+        if not ready:
             raise RuntimeError("replay or update schedule is not ready")
         self._validate(batch)
         with _mode(self.online, True), _mode(self.target, False):
-            with torch.no_grad():
-                targets = self.targets(self.target, batch).detach()
-            self.optimizer.zero_grad(set_to_none=True)
-            loss = self.loss(self.online, batch, targets)
+            if chronology:
+                self.optimizer.zero_grad(set_to_none=True)
+                with torch.enable_grad():
+                    device_type = batch.chronology.observations.device.type
+                    # A no-grad burn-in cast must not be reused for gradient-enabled learning.
+                    autocast = (torch.autocast(device_type=device_type, dtype=torch.get_autocast_dtype(device_type),
+                                               cache_enabled=False)
+                                if torch.is_autocast_enabled(device_type) else nullcontext())
+                    with autocast:
+                        alignment = build_recurrent_alignment(
+                            self.online, self.target, batch.chronology, horizon=batch.raw.window.horizon,
+                        )
+                    loss = self.chronology_objective(batch, alignment)
+            else:
+                with torch.no_grad():
+                    targets = self.targets(self.target, batch).detach()
+                self.optimizer.zero_grad(set_to_none=True)
+                loss = self.loss(self.online, batch, targets)
             if loss.ndim or not torch.isfinite(loss):
                 raise ValueError("expected a finite scalar loss")
             loss.backward()

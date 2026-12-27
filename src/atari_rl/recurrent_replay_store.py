@@ -17,6 +17,7 @@ from .replay import _OBSERVATION_DTYPES, _cpu_tensor, _stack_column
 
 if TYPE_CHECKING:
     from .learners.recurrent_learner import Counters
+    from .learners.replay_history import PreparedRecurrentBatch, ReplayReadiness
 
 
 _STATE_DTYPES = {"float32": torch.float32, "float64": torch.float64,
@@ -87,6 +88,10 @@ class RecurrentReplayStore:
 
     def __getitem__(self, index: int) -> RecurrentReplayRow:
         return _owned_row(self._rows[index])
+
+    def _retained_view(self) -> tuple[RecurrentReplayRow, ...]:
+        """Capture one publication for internal, read-only history inspection."""
+        return tuple(self._rows)
 
     def _validate_next(self, row: RecurrentReplayRow, rows: deque[RecurrentReplayRow]) -> None:
         if not isinstance(row, RecurrentReplayRow):
@@ -218,13 +223,9 @@ class RecurrentUniformSampler:
     def __init__(self, seed: int):
         self._generator = torch.Generator(device="cpu").manual_seed(seed)
 
-    def sample(self, replay: RecurrentReplayStore, size: int) -> RecurrentReplayBatch:
-        occupancy = len(replay)
-        if type(size) is not int or not 1 <= size <= occupancy:
-            raise ValueError("sample size must be positive and no greater than replay occupancy")
-        generator = self._generator.clone_state()
-        positions = tuple(torch.randperm(occupancy, generator=generator, device="cpu")[:size].tolist())
-        rows = [replay[index] for index in positions]
+    @staticmethod
+    def _batch(replay: RecurrentReplayStore, positions: tuple[int, ...],
+               rows: list[RecurrentReplayRow], *, validate: bool = True) -> RecurrentReplayBatch:
         sequences = tuple(SampledSequence(row.sequence_id, row.actor_id, row.episode_id, row.segment_id,
                                           row.start_step_id, row.behavior) for row in rows)
         batch = RecurrentReplayBatch(
@@ -232,9 +233,46 @@ class RecurrentUniformSampler:
             pre_state=merge_lanes([row.pre_state for row in rows]),
             **{name: _stack_column(name, [getattr(row, name) for row in rows]) for name in _ROW_COLUMNS},
         )
-        batch.validate()
+        if validate:
+            batch.validate()
+        return batch
+
+    def sample(self, replay: RecurrentReplayStore, size: int) -> RecurrentReplayBatch:
+        occupancy = len(replay)
+        if type(size) is not int or not 1 <= size <= occupancy:
+            raise ValueError("sample size must be positive and no greater than replay occupancy")
+        generator = self._generator.clone_state()
+        positions = tuple(torch.randperm(occupancy, generator=generator, device="cpu")[:size].tolist())
+        rows = [replay[index] for index in positions]
+        batch = self._batch(replay, positions, rows)
         self._generator = generator
         return batch
+
+    def chronology_readiness(self, replay: RecurrentReplayStore, size: int) -> "ReplayReadiness":
+        """Inspect eligible rows without drawing or advancing the generator."""
+        from .learners.replay_history import RetainedHistory
+
+        return RetainedHistory(replay._retained_view()).readiness(size)
+
+    def sample_chronology(self, replay: RecurrentReplayStore, size: int) -> "PreparedRecurrentBatch":
+        """Draw uniformly from one snapshot and own its reconstructed history."""
+        from .learners.replay_history import RetainedHistory
+
+        history = RetainedHistory(replay._retained_view())
+        readiness = history.readiness(size)
+        if not readiness.ready:
+            raise RuntimeError(
+                f"waiting for eligible replay: eligible={readiness.eligible_count}, "
+                f"required={readiness.required_count}, exclusions={readiness.exclusions}"
+            )
+        eligible = tuple(history.anchors)
+        generator = self._generator.clone_state()
+        order = torch.randperm(len(eligible), generator=generator, device="cpu")[:size].tolist()
+        positions = tuple(eligible[index] for index in order)
+        raw = self._batch(replay, positions, [history.rows[index] for index in positions], validate=False)
+        prepared = history.prepare(raw)
+        self._generator = generator
+        return prepared
 
     def state_dict(self) -> dict:
         return {"generator": self._generator.get_state()}
