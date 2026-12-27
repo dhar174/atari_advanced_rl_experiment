@@ -15,7 +15,7 @@
    - Open frontier frames upgrade once from `has_transition=False` to `has_transition=True` without duplicating `next_observation` pixels.
    - `terminal_observation` occupies a closed terminal-only frame slot (`is_terminal_frame=True, has_transition=False`) linked via dedicated `terminal_next_*` arrays, strictly separated from cross-segment `_next_*` links so `stack_boundary="episode"` across life-loss never orphans terminal observations or leaks autoreset observations.
    - `FrameReplayStore.append_tick()` prepares and validates the entire tick (including `observation_reset=True` on first lane step, duplicate `actor_id` rejection, `int64.max` guards, and stack parity on both `observation` and `terminal_observation`) before mutating the ring, index, or lane cursors.
-   - `FrameStore.load_state_dict()` performs strict key/type/invariant validation and bumps `store.epoch` so pre-restore `FrameRef`/`SequenceStartRef` handles cannot alias restored state.
+   - FrameStore checkpoint version 2 persists a 16-byte write identity and an eight-byte decision ordinal per slot. A handle survives restoration of its original frame. Foreign rings and divergent writes after rollback receive different identities even at equal frame IDs and generations. The transient store epoch rejects gathers interrupted by a restore. Version 1 lacks these identities and cannot safely validate existing handles.
 
 3. **Generation-safe references and bounded overwrite-race protection:**
    - Every slot carries monotonic 64-bit `generation` and `frame_id`. Slot reuse bumps `generation` and clears `occupied` before payload mutation.
@@ -34,9 +34,15 @@
    - `stack_boundary`: `"segment"` (default, matching `NativeBoundaryEnv` + `VecFrameStack`) or `"episode"` (visual continuity across life-loss without crossing episode or recurrent segment boundaries).
    - `state_snapshot_stride`: defaults to `1` (full R07 parity); larger strides align snapshots to `segment_step % stride == 0` with `always_snapshot=observation_reset`, allocate a free-list pool, and restrict mid-segment starts to snapshotted slots.
    - `behavior_noise_refs` is stored per transition with shape `[B, T]` (`-1` on invalid slots), and `state_policy_version` tracks the policy version that produced `pre_state` via `_LaneCursor.last_post_state_policy_version`.
-   - `RecurrentLearner.attach_actor_collection()` rejects reused `actor_id`s already present in restored `FrameReplayStore` lane history so post-restore collection requires a fresh actor ID namespace.
+   - After restore, new actor IDs may start normally. Reused IDs require a reset session at decision zero in a strictly newer episode for each lane. The first successful tick flushes any retained short tail and starts a separate timeline. Replay never restores simulator state or live actor carry.
+   - With bootstrap heads configured, the learner requires a membership provider. Explicit membership is independent of the behavior head. Unknown producing-policy versions remain unknown across a change to a known acting policy.
+   - Episode-continuous stacks preserve broken predecessor links after eviction. A recurrent reset permits visual padding only at a true episode start in this mode. Vector tick preflight checks successor and generation limits, vocabulary capacity and earlier writes that would evict a later lane's inputs.
 
 6. **Separated durable vs. ephemeral accounting:**
    - `FrameReplayMemoryReport` (snapshotted under `store.lock`) and `resources.replay_storage()` (preserving custom mapping payloads regardless of `status`) report durable ring/metadata/index/state/priority bytes separately from bounded ephemeral `StagingPool` bytes, with `feature_cache_bytes=0`.
    - `index_bytes` measures backing bytes for NumPy `SequenceIndex` arrays (excluding Python heap `_plans`, `_reasons`, and lane cursor dicts).
    - `StagingPool` requests `pin_memory` only when `torch.cuda.is_available()` and reports both `pin_memory_requested` and `pin_memory_active` truthfully on CPU-only hosts.
+
+   - Transition metadata uses 151 bytes per slot. Retained episodes count actor and episode pairs. Decision spans use the order of transition attachment, excluding terminal-only and frontier frames.
+   - The default sample limit is 64 rows. Configure `max_batch_size` explicitly for larger samples. Each pooled assembly reserves a lease before allocating its metadata. NumPy gathers directly into staging. Ordinary sampling clones the output for ownership, while `sample_staged` returns a lease for the duration of a context.
+   - Reports measure durable array storage and current pool allocation. At the configured row limit they estimate staging capacity, an owned observation copy, returned metadata and state tensors, and assembly scratch for frame indices, padding and pre-merge carry. The sampler permutation uses the current valid start count. Python objects, caller-retained batches, validation temporaries and allocator overhead need separate process measurements.

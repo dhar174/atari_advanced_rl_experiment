@@ -258,6 +258,22 @@ outside this checkpoint. The earlier fixed-row collector and replay versions
 retain their original interfaces.
 
 
+### Frame-addressed collection
+
+With `FrameReplayStore`, set `max_batch_size` to cover the largest requested
+sample (default 64). A configured `bootstrap_heads=K` requires
+`attach_actor_collection(actor, select_actions, bootstrap_membership=provider)`.
+The provider receives the ordered tuple of actor steps and returns a NumPy
+boolean array of shape `[lanes, K]`. It owns any random state and must be
+reattached after restore. Direct writes supply `bootstrap_masks` to
+`append_tick`. Acting head selection and data membership are independent.
+
+To reuse actor IDs after restoring frame replay, create a fresh session with
+`starting_episode` above every reused lane's last saved episode. Reset that
+session before attaching it. Its first tick starts at step zero with fresh
+carry and no link to old frames. Reusing an overlapping episode is rejected.
+For new actor IDs the normal reset and attachment workflow still applies.
+
 ## Masked recurrent readout
 
 Use `readout_replay(model, batch, seed=...)` for a sampled native timeline.

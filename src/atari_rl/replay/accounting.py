@@ -1,9 +1,12 @@
-"""Exact durable and ephemeral memory accounting for frame-addressed replay."""
+"""Replay backing storage and configured sample assembly cost estimates."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
 
 from .frame_store import CAPACITY_UNIT
 
@@ -65,6 +68,12 @@ class FrameReplayMemoryReport:
     priority_bytes: int
     total_replay_bytes: int
     staging_pool_bytes: int
+    max_batch_size: int
+    staging_capacity_bytes: int
+    owned_observation_bytes: int
+    sample_metadata_bytes: int
+    assembly_scratch_bytes: int
+    sampler_permutation_bytes: int
     staging_inflight_batches: int
     staging_max_inflight_batches: int
     pin_memory_requested: bool
@@ -87,7 +96,23 @@ class FrameReplayMemoryReport:
 
 
 def build_memory_report(replay: FrameReplayStore) -> FrameReplayMemoryReport:
-    """Collect exact durable and ephemeral byte counts from a live FrameReplayStore."""
+    """Measure backing arrays and estimate major temporary buffers at max_batch_size.
+
+    Per-sample estimates exclude Python objects, allocator overhead, validation
+    temporaries, and any batches kept alive by a caller after sampling.
+    """
+    spec = replay.spec
+    b, t, c = spec.max_batch_size, spec.window.transitions, spec.stack_size
+    pixels = estimate_materialized_sequence_bytes(b, t + 1, c, spec.frame_shape)
+    # Per transition: action, reward, noise ID and eight masks. Four
+    # observation masks plus two int64 IDs and two float32 scalars per row.
+    metadata = b * (28 * t + 4 * (t + 1) + 24 + spec.window.learning * (spec.bootstrap_heads or 0))
+    state_bytes = 0
+    if spec.cell is not None:
+        element = torch.empty((), device="cpu", dtype=getattr(torch, spec.state_dtype)).element_size()
+        state_bytes = b * spec.layers * spec.hidden * element * (2 if spec.cell == "LSTM" else 1)
+    # Slot map, padding bitmap and individual state copies before merge_lanes.
+    scratch = b * (t + 1) * c * (np.dtype(np.intp).itemsize + 1) + state_bytes
     store = replay.store
     index = replay.index
     with store.lock:
@@ -118,6 +143,12 @@ def build_memory_report(replay: FrameReplayStore) -> FrameReplayMemoryReport:
             priority_bytes=priority_bytes,
             total_replay_bytes=total_durable,
             staging_pool_bytes=int(staging["staging_pool_bytes"]),
+            max_batch_size=b,
+            staging_capacity_bytes=spec.max_inflight_batches * pixels,
+            owned_observation_bytes=pixels,
+            sample_metadata_bytes=metadata + state_bytes,
+            assembly_scratch_bytes=scratch,
+            sampler_permutation_bytes=8 * index.valid_start_count,
             staging_inflight_batches=int(staging["staging_inflight_batches"]),
             staging_max_inflight_batches=int(staging["staging_max_inflight_batches"]),
             pin_memory_requested=bool(staging["pin_memory_requested"]),
@@ -159,6 +190,12 @@ def build_storage_report(replay: FrameReplayStore) -> dict[str, int | str | bool
         "hidden_state_bytes": report.recurrent_state_bytes,
         "priority_index_bytes": report.priority_bytes,
         "staging_bytes": report.staging_pool_bytes,
+        "max_batch_size": report.max_batch_size,
+        "staging_capacity_bytes": report.staging_capacity_bytes,
+        "owned_observation_bytes": report.owned_observation_bytes,
+        "sample_metadata_bytes": report.sample_metadata_bytes,
+        "assembly_scratch_bytes": report.assembly_scratch_bytes,
+        "sampler_permutation_bytes": report.sampler_permutation_bytes,
         "staging_inflight_batches": report.staging_inflight_batches,
         "staging_max_inflight_batches": report.staging_max_inflight_batches,
         "pin_memory_requested": report.pin_memory_requested,

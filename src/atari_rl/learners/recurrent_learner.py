@@ -5,9 +5,11 @@ from dataclasses import dataclass
 import math
 from typing import Generic, Literal, TypeVar
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 
+from ..actors.collector import ActorStep
 from ..actors.session import ActionSelector, RecurrentActorSession
 from ..counters import sequence_positions
 from ..recurrent_replay import RecurrentReplayRow
@@ -16,6 +18,7 @@ from ..replay import Batch, FrameReplayBatch, FrameReplayStore, Replay, Sampler
 from ..replay_windows import ReplayWindowAssembler
 
 
+BootstrapMembership = Callable[[tuple[ActorStep, ...]], np.ndarray]
 Item = TypeVar("Item")
 Sample = TypeVar("Sample", bound=Batch)
 
@@ -107,6 +110,7 @@ class _ActorCollection:
     actor: RecurrentActorSession
     select_actions: ActionSelector
     windows: ReplayWindowAssembler | None = None
+    bootstrap_membership: BootstrapMembership | None = None
 
 
 class RecurrentLearner(Generic[Item, Sample]):
@@ -139,6 +143,8 @@ class RecurrentLearner(Generic[Item, Sample]):
                             ("update_interval", schedule.update_interval)):
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        if isinstance(replay, FrameReplayStore) and batch_size > replay.spec.max_batch_size:
+            raise ValueError("learner batch_size exceeds frame replay max_batch_size")
         if gradient_policy not in ("dense", "active"):
             raise ValueError("expected dense or active gradient policy")
         self.gradient_policy = gradient_policy
@@ -149,20 +155,28 @@ class RecurrentLearner(Generic[Item, Sample]):
         self.collector, self.evaluator = collector, evaluator
         self.targets, self.loss, self.metrics = targets, loss, metrics
 
-    def attach_actor_collection(self, actor: RecurrentActorSession, select_actions: ActionSelector) -> None:
+    def attach_actor_collection(
+        self, actor: RecurrentActorSession, select_actions: ActionSelector, *,
+        bootstrap_membership: BootstrapMembership | None = None,
+    ) -> None:
         """Attach a fresh actor session using identities for this environment session.
 
         After restore, replay and sampler restore separately from live actor
         carry (and for ``RecurrentReplayStore``, unflushed
         ``ReplayWindowAssembler`` tails are not captured in ``state_dict()``).
-        For ``FrameReplayStore``, attaching an ``actor_id`` already recorded in
-        the restored lane table is rejected so post-restore collection cannot
-        silently collide with historical lane cursors.
+        Reused frame actors must be reset into strictly newer episodes.
+        For configured bootstrap heads, supply a provider returning bool [lanes, heads]
+        in record order. Reattach the provider after restore. Its RNG is caller-owned.
         """
         if not isinstance(self.replay, (RecurrentReplayStore, FrameReplayStore)):
             raise ValueError("actor collection requires a native recurrent FIFO or frame-addressed replay")
         if self._actor_collection is not None:
             raise RuntimeError("an actor collection is already attached")
+        needs_membership = isinstance(self.replay, FrameReplayStore) and self.replay.spec.bootstrap_heads is not None
+        if needs_membership and not callable(bootstrap_membership):
+            raise ValueError("configured bootstrap heads require a bootstrap_membership provider")
+        if not needs_membership and bootstrap_membership is not None:
+            raise ValueError("bootstrap_membership requires frame replay with bootstrap heads")
         if isinstance(self.replay, RecurrentReplayStore):
             windows: ReplayWindowAssembler | None = ReplayWindowAssembler(
                 self.replay.spec.window,
@@ -170,15 +184,9 @@ class RecurrentLearner(Generic[Item, Sample]):
                 first_sequence_id=self.counters.collected_sequences,
             )
         else:
-            with self.replay.store.lock:
-                existing = sorted(set(actor.actor_ids) & set(self.replay._lanes.keys()))
-            if existing:
-                raise ValueError(
-                    f"actor_ids already present in FrameReplayStore lane history: {existing}; "
-                    "attach a fresh actor_id namespace after restore"
-                )
+            self.replay.validate_actor_session(actor.actor_ids, actor.fresh_episode_ids)
             windows = None
-        self._actor_collection = _ActorCollection(actor, select_actions, windows)
+        self._actor_collection = _ActorCollection(actor, select_actions, windows, bootstrap_membership)
 
     def _publish_actor_rows(self, rows: tuple[RecurrentReplayRow, ...], decisions: int) -> None:
         if rows:
@@ -211,7 +219,11 @@ class RecurrentLearner(Generic[Item, Sample]):
             def publish(records):
                 if not isinstance(self.replay, FrameReplayStore):
                     raise RuntimeError("actor collection requires a frame-addressed replay store")
-                published = self.replay.append_tick(records)
+                provider = collection.bootstrap_membership
+                masks = provider(records) if provider is not None else None
+                published = self.replay.append_tick(
+                    records, bootstrap_masks=masks, new_session=all(s.step_id == 0 for s in records),
+                )
                 self.counters.collected_sequences += published
                 self.counters.real_agent_decisions += len(records)
         else:
