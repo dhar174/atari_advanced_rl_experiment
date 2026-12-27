@@ -404,20 +404,9 @@ class SequenceIndex:
             total_obs = total_trans + 1
 
         cur_gen = int(s._generation[slot])
-        start_ref = FrameRef(
-            slot=int(slot),
-            generation=cur_gen,
-            frame_id=int(s._frame_id[slot]),
-            episode_id=int(s._episode_id[slot]),
-            segment_id=int(s._segment_id[slot]),
-        )
-        first_obs_ref = FrameRef(
-            slot=int(first_obs),
-            generation=int(s._generation[first_obs]),
-            frame_id=int(s._frame_id[first_obs]),
-            episode_id=int(s._episode_id[first_obs]),
-            segment_id=int(s._segment_id[first_obs]),
-        )
+        start_ref = s.ref_for_slot(slot)
+        first_obs_ref = s.ref_for_slot(first_obs)
+        assert start_ref is not None and first_obs_ref is not None
         if int(self._published_gen[slot]) == cur_gen and int(self._published_seq_id[slot]) >= 0:
             seq_id = int(self._published_seq_id[slot])
         else:
@@ -737,6 +726,8 @@ class SequenceIndex:
                     raise ValueError("duplicate saved sequence plan slot")
                 if seq_id in seen_seq_ids:
                     raise ValueError("duplicate sequence_id in saved sequence index")
+                if pub_gen[slot] != self._store._generation[slot] or pub_seq[slot] != seq_id:
+                    raise ValueError("inconsistent published start identity")
                 if not isinstance(raw_ref, Mapping):
                     raise ValueError("invalid saved sequence start_ref")
                 saved_order.append(slot)

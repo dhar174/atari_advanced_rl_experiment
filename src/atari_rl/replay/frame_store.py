@@ -26,6 +26,13 @@ _STATE_NUMPY_DTYPES: dict[str, torch.dtype] = {
 CAPACITY_UNIT = "unique_frames"
 
 
+class _UseBehaviorVersion:
+    """Direct writes default to behavior version. Explicit None means unknown."""
+
+
+_DEFAULT_VERSION = _UseBehaviorVersion()
+
+
 def _backing_nbytes(arrays: list[object]) -> int:
     """Sum unique raw backing bytes across NumPy arrays and CPU tensors."""
     seen: set[int] = set()
@@ -506,7 +513,7 @@ class FrameStore:
         behavior_policy_version: int | None = None,
         behavior_noise_ref: int | None = None,
         pre_state: State | None = None,
-        state_policy_version: int | None = None,
+        state_policy_version: int | None | _UseBehaviorVersion = _DEFAULT_VERSION,
         bootstrap_mask: np.ndarray | None = None,
     ) -> tuple[int, int, int, int, tuple[torch.Tensor, ...] | None]:
         """Validate transition arguments without mutating the store."""
@@ -527,7 +534,7 @@ class FrameStore:
         noise_ref_val = _validate_optional_nonneg_int("behavior_noise_ref", behavior_noise_ref, max_value=int64_max)
         state_ver_val = _validate_optional_nonneg_int(
             "state_policy_version",
-            behavior_policy_version if state_policy_version is None else state_policy_version,
+            behavior_policy_version if state_policy_version is _DEFAULT_VERSION else state_policy_version,
             max_value=int64_max,
         )
         if behavior_source is not None and (type(behavior_source) is not str or not behavior_source.strip()):
@@ -708,7 +715,7 @@ class FrameStore:
         behavior_policy_version: int | None = None,
         behavior_noise_ref: int | None = None,
         pre_state: State | None = None,
-        state_policy_version: int | None = None,
+        state_policy_version: int | None | _UseBehaviorVersion = _DEFAULT_VERSION,
         bootstrap_mask: np.ndarray | None = None,
         segment_step: int | None = None,
         always_snapshot: bool = False,

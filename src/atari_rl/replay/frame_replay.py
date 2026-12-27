@@ -385,7 +385,7 @@ class FrameReplayStore:
         # else the current step's policy version at a fresh segment reset.
         state_policy_version = (
             behavior_policy_version
-            if (is_new_segment or cursor.last_post_state_policy_version is None)
+            if is_new_segment
             else cursor.last_post_state_policy_version
         )
         self._store.validate_transition_fields(
@@ -419,12 +419,19 @@ class FrameReplayStore:
             if (is_new_segment and self._spec.stack_boundary == "episode"
                     and cursor.last_decision_ref is not None
                     and cursor.last_episode_id == step.episode_id
-                    and not cursor.last_boundary_episode_reset
-                    and self._store.is_alive(cursor.last_decision_ref)):
+                    and not cursor.last_boundary_episode_reset):
                 prev_link = cursor.last_decision_ref
             seg_step = 0 if is_new_segment else cursor.segment_step
 
+        # Keep the missing predecessor as a broken link. Only genuine episode
+        # starts may use stack padding, even when the recurrent state resets.
+        evicted_prev = None
+        if prev_link is not None and not self._store.is_alive(prev_link):
+            evicted_prev, prev_link = prev_link, None
+
         if verify_stack_parity:
+            if evicted_prev is not None and self._spec.stack_size > 1 and step.observation.ndim == 3:
+                raise StaleReferenceError("cannot verify stack after visual predecessor eviction")
             if step.observation.shape == (self._spec.stack_size, *self._spec.frame_shape):
                 expected = self._build_expected_stack_preview_unlocked(
                     raw_obs,
@@ -464,6 +471,7 @@ class FrameReplayStore:
             "bootstrap_mask": bootstrap_mask,
             "reuse_frontier": reuse_frontier,
             "prev_link": prev_link,
+            "evicted_prev": evicted_prev,
             "seg_step": seg_step,
             "flush_prior_frontier": flush_prior_frontier,
             "cursor": cursor,
@@ -499,6 +507,13 @@ class FrameReplayStore:
                 notify=False,
             )
             published += pub
+            missing = prepared["evicted_prev"]
+            if missing is not None:
+                # The new observation has no transition yet and cannot be indexed.
+                slot = obs_ref.slot
+                self._store._prev_slot[slot] = missing.slot
+                self._store._prev_gen[slot] = missing.generation
+                self._store._prev_frame_id[slot] = missing.frame_id
 
         self._store.attach_transition(
             obs_ref,
@@ -566,6 +581,38 @@ class FrameReplayStore:
         self._lanes[step.actor_id] = cursor
         return published
 
+    def _preflight_writes_unlocked(self, prepared_steps: list[dict]) -> None:
+        """Simulate the bounded set of physical writes before publishing any lane."""
+        s = self._store
+        limit = int(np.iinfo(np.int64).max)
+        cursor = s.write_cursor
+        generations: dict[int, int] = {}
+        sources: set[str] = set()
+        count = 0
+        for prepared in prepared_steps:
+            step = prepared["step"]
+            source = prepared["behavior_source"]
+            if source is not None and source not in s._source_to_id:
+                sources.add(source)
+            lane = prepared["cursor"]
+            required = lane.open_frontier_ref if prepared["reuse_frontier"] else prepared["prev_link"]
+            if required is not None and required.slot in generations:
+                raise StaleReferenceError("earlier lane would evict a required frame within this tick")
+            successor = not step.boundary.segment_end or prepared["raw_term"] is not None
+            if successor and (step.step_id >= limit or prepared["seg_step"] >= limit):
+                raise ValueError("successor exceeds int64 range")
+            for _ in range(int(not prepared["reuse_frontier"]) + int(successor)):
+                generation = generations.get(cursor, int(s._generation[cursor])) + 1
+                if generation >= limit:
+                    raise OverflowError("generation counter exhausted during tick")
+                generations[cursor] = generation
+                cursor = (cursor + 1) % s.capacity_frames
+                count += 1
+        if s.next_frame_id + count > limit:
+            raise OverflowError("frame_id counter exhausted during tick")
+        if len(s._source_vocab) + len(sources) > np.iinfo(np.int16).max:
+            raise ValueError("behavior source vocabulary exceeded int16 limit")
+
     def append_tick(
         self,
         records: Sequence[ActorStep],
@@ -607,6 +654,7 @@ class FrameReplayStore:
                         verify_stack_parity=verify_stack_parity,
                     )
                 )
+            self._preflight_writes_unlocked(prepared_steps)
             for prepared in prepared_steps:
                 published += self._commit_prepared_step_unlocked(prepared)
         return published
@@ -751,6 +799,14 @@ class FrameReplayStore:
                 self._store.load_state_dict(state["store"])
                 self._index.load_state_dict(state["index"])
                 for actor_id, cursor in lanes.items():
+                    for ref in (cursor.open_frontier_ref, cursor.last_decision_ref):
+                        if ref is None:
+                            continue
+                        if not 0 <= ref.slot < self.capacity_frames:
+                            raise ValueError("lane reference slot out of range")
+                        if (self._store._generation[ref.slot] <= ref.generation
+                                and not self._store.is_alive(ref)):
+                            raise ValueError("lane reference disagrees with saved frame identity")
                     if cursor.open_frontier_ref is not None and self._store.is_alive(cursor.open_frontier_ref):
                         slot = cursor.open_frontier_ref.slot
                         if (int(self._store._actor_id[slot]) != actor_id
