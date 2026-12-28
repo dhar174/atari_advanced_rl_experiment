@@ -585,6 +585,7 @@ class FrameReplayStore:
         """Simulate the bounded set of physical writes before publishing any lane."""
         s = self._store
         limit = int(np.iinfo(np.int64).max)
+        self._index._preflight_publications_unlocked(len(prepared_steps))
         cursor = s.write_cursor
         generations: dict[int, int] = {}
         sources: set[str] = set()
@@ -666,6 +667,7 @@ class FrameReplayStore:
         """Flush open lane frontiers so pending learning decisions become sampleable."""
         published = 0
         with self._store.lock:
+            self._index._preflight_publications_unlocked(0)
             for cursor in self._lanes.values():
                 if cursor.open_frontier_ref is not None and self._store.is_alive(cursor.open_frontier_ref):
                     published += self._index.mark_open_tail_flushed(cursor.open_frontier_ref.slot)

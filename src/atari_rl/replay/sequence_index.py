@@ -15,6 +15,9 @@ from ..recurrent_replay import ReplayWindow
 from .frame_store import EvictionNotice, FrameStore
 from .refs import FrameRef, SequenceStartRef, StaleReferenceError
 
+# The Python counter may reach this exhausted sentinel. Stored IDs may not.
+_SEQUENCE_LIMIT = 1 << 63
+
 BoundaryPolicy = Literal["pad_and_mask", "exclude_incomplete"]
 StackBoundary = Literal["segment", "episode"]
 
@@ -109,8 +112,8 @@ class SequenceIndex:
                 "require_pre_state=False is only supported when cell is None; "
                 "mid-segment recurrent starts require a stored pre_state snapshot"
             )
-        if type(first_sequence_id) is not int or first_sequence_id < 0:
-            raise ValueError("first_sequence_id must be a nonnegative integer")
+        if type(first_sequence_id) is not int or not 0 <= first_sequence_id < _SEQUENCE_LIMIT:
+            raise ValueError("first_sequence_id must fit nonnegative int64")
 
         self._store = store
         self._window = window
@@ -175,6 +178,21 @@ class SequenceIndex:
     def next_sequence_id(self) -> int:
         with self._store.lock:
             return self._next_sequence_id
+
+    def _preflight_publications_unlocked(self, incoming: int) -> None:
+        """Reserve an upper bound for all lanes, including previously pending tails."""
+        remaining = _SEQUENCE_LIMIT - self._next_sequence_id
+        s = self._store
+        if remaining >= s.capacity_frames + incoming:
+            return
+        # Only scan at exhaustion. Each resident or incoming transition can
+        # publish at most once, even when a drained window is extended.
+        pending = np.count_nonzero(
+            s._occupied & s._has_transition
+            & ((self._published_gen != s._generation) | (self._published_seq_id < 0))
+        )
+        if pending + incoming > remaining:
+            raise OverflowError("insufficient int64 sequence IDs for replay publication")
 
     def add_listener(self, listener: SequenceIndexListener) -> None:
         with self._store.lock:
@@ -482,6 +500,8 @@ class SequenceIndex:
             int(self._published_gen[slot]) == cur_gen and int(self._published_seq_id[slot]) >= 0
         )
         if not already_published:
+            if new_plan.sequence_id >= _SEQUENCE_LIMIT:
+                raise OverflowError("sequence ID exhausted")
             self._published_gen[slot] = cur_gen
             self._published_seq_id[slot] = new_plan.sequence_id
             self._next_sequence_id += 1
@@ -696,7 +716,8 @@ class SequenceIndex:
         cap = self._store.capacity_frames
         next_seq = state["next_sequence_id"]
         pub = state["published_starts"]
-        if type(next_seq) is not int or next_seq < 0 or type(pub) is not int or pub < 0 or next_seq < pub:
+        if (type(next_seq) is not int or not 0 <= next_seq <= _SEQUENCE_LIMIT
+                or type(pub) is not int or not 0 <= pub <= next_seq):
             raise ValueError("invalid sequence index counters")
         seg_step = state["segment_step"]
         flushed = state["flushed_tail_gen"]

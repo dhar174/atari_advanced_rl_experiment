@@ -66,3 +66,46 @@ def test_migrated_store_preserves_frames_and_rejects_duplicate_transition_writes
         r.load_state_dict(bad)
     assert_same(before, r.state_dict())
     r.index.validate_start(start)
+
+
+def test_final_publication_id_cannot_partially_publish_a_vector_tick():
+    r = replay()
+    saved = r.state_dict()
+    saved["index"]["next_sequence_id"] = 2**63 - 1
+    r.load_state_dict(saved)
+    before = r.state_dict()
+    with pytest.raises(OverflowError):
+        r.append_tick([step(0), step(1, pixel=10)])
+    assert_same(before, r.state_dict())
+    assert r.index.valid_slot_array().size == 0
+    r.append_tick([step(0)])
+    assert r[0].sequence_id == 2**63 - 1
+    r.load_state_dict(r.state_dict())
+    before = r.state_dict()
+    with pytest.raises(OverflowError):
+        r.append_tick([step(0, 1, 2)])
+    assert_same(before, r.state_dict())
+
+
+def test_drain_and_extension_reserve_ids_for_pending_starts():
+    r = FrameReplayStore(FrameReplaySpec(
+        capacity_frames=12, frame_shape=(4, 4), stack_size=1,
+        window=ReplayWindow(0, 2, 1), actions=2,
+    ))
+    r.append_tick([step(0), step(1, pixel=10)])
+    assert len(r) == 0
+    saved = r.state_dict()
+    saved["index"]["next_sequence_id"] = 2**63 - 1
+    r.load_state_dict(saved)
+    before = r.state_dict()
+    with pytest.raises(OverflowError):
+        r.drain()
+    assert_same(before, r.state_dict())
+    with pytest.raises(OverflowError):
+        r.append_tick([step(0, 1, 2, end=_boundary(terminated=True))])
+    assert_same(before, r.state_dict())
+    invalid = r.state_dict()
+    invalid["index"]["next_sequence_id"] = 2**63 + 1
+    with pytest.raises(ValueError, match="counters"):
+        r.load_state_dict(invalid)
+    assert_same(before, r.state_dict())
