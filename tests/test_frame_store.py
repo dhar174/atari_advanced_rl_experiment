@@ -131,9 +131,11 @@ def test_unique_frame_storage_and_write_once_transition() -> None:
 
     # Attaching a transition twice or on a terminal-only slot must fail.
     with pytest.raises(ValueError, match="already attached"):
-        store.attach_transition(refs[0], action=0, reward=0.0, boundary=_open_boundary())
+        store.attach_transition(refs[0], action=0, reward=0.0, boundary=_open_boundary(),
+                                bootstrap_mask=np.ones(2, dtype=bool))
     with pytest.raises(ValueError, match="terminal-only"):
-        store.attach_transition(refs[3], action=0, reward=0.0, boundary=_open_boundary())
+        store.attach_transition(refs[3], action=0, reward=0.0, boundary=_open_boundary(),
+                                bootstrap_mask=np.ones(2, dtype=bool))
     # Linking a frame after a terminal-only frame must fail.
     with pytest.raises(ValueError, match="terminal-only"):
         store.append_frame(
@@ -289,8 +291,8 @@ def test_storage_bytes_breakdown_matches_backing_arrays() -> None:
     assert bytes_map["bootstrap_behavior_metadata_bytes"] == 16 * (2 + 4 + 8 + 8 + 3)
     expected_state = 16 * (1 + 4 + 8) + 2 * (16 * 1 * 5 * 4)
     assert bytes_map["recurrent_state_bytes"] == expected_state
-    # 11 bools (11) + 4 int32 (16) + 12 int64 (96) + 1 float32 reward (4) = 127 bytes/slot
-    assert bytes_map["transition_metadata_bytes"] == 16 * (11 + 16 + 96 + 4)
+    # 11 bools (11) + 4 int32 (16) + 12 int64 (96) + 1 float32 reward (4) + write identity (16) + decision ID (8)
+    assert bytes_map["transition_metadata_bytes"] == 16 * (11 + 16 + 96 + 4 + 16 + 8)
 
 
 def test_frame_store_terminal_and_cross_segment_links_and_overflow_guards() -> None:
@@ -451,3 +453,62 @@ def test_frame_store_state_dict_roundtrip_and_tamper_rejection() -> None:
     bad_dense["state"]["state_pool_index"][0] = 1
     with pytest.raises(ValueError, match="state_pool_index"):
         dense.load_state_dict(bad_dense)
+
+
+def test_checkpoint_history_rejects_foreign_equal_counters_and_divergent_writes():
+    spec = FrameStoreSpec(capacity_frames=4, frame_shape=(2, 2), actions=2)
+    a, b = FrameStore(spec), FrameStore(spec)
+
+    def insert(store, pixel):
+        return store.append_frame(_frame(pixel, (2, 2)), actor_id=0, episode_id=0,
+                                  segment_id=0, step_id=store.total_inserted)[0]
+
+    old = insert(a, 10)
+    saved = a.state_dict()
+    insert(b, 20)
+    a.load_state_dict(b.state_dict())
+    with pytest.raises(StaleReferenceError):
+        a.resolve_frame(old)
+    a.load_state_dict(saved)
+    assert a.is_alive(old)
+    abandoned = insert(a, 30)
+    a.load_state_dict(saved)
+    insert(a, 40)
+    assert not a.is_alive(abandoned)
+
+
+def test_actor_scoped_history_counts_decisions_without_terminal_pixels():
+    s = FrameStore(FrameStoreSpec(capacity_frames=6, frame_shape=(2, 2), actions=2))
+    for actor in (0, 1):
+        ref, _ = s.append_frame(_frame(1, (2, 2)), actor_id=actor, episode_id=0,
+                                segment_id=0, step_id=0, observation_reset=True)
+        s.attach_transition(ref, action=0, reward=0., boundary=_terminal_boundary(), terminal_obs_available=True)
+        s.append_frame(_frame(2, (2, 2)), actor_id=actor, episode_id=0, segment_id=0,
+                       step_id=1, prev_ref=ref, is_terminal_frame=True)
+    span = s.history_span()
+    assert (span["retained_episodes"], span["retained_decision_span"]) == (2, 2)
+
+
+def test_direct_bootstrap_membership_is_explicit_before_any_write():
+    store = FrameStore(FrameStoreSpec(
+        capacity_frames=3, frame_shape=(2, 2), actions=2, bootstrap_heads=2,
+        cell="GRU", hidden=2, state_pool_capacity=1,
+    ))
+    ref, _ = store.append_frame(_frame(1, (2, 2)), actor_id=0, episode_id=0,
+                                segment_id=0, step_id=0, observation_reset=True)
+    fields = dict(action=0, reward=1., boundary=_open_boundary(), behavior_source="greedy",
+                  pre_state=torch.ones((1, 1, 2)))
+    before = store.state_dict()["state"]
+    with pytest.raises(ValueError, match="bootstrap_mask"):
+        store.attach_transition(ref, **fields)
+    for key, value in store.state_dict()["state"].items():
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(value, before[key])
+        else:
+            np.testing.assert_equal(value, before[key])
+
+    # Explicit exclusion is a valid membership choice for a transition.
+    empty = np.zeros(2, dtype=bool)
+    assert store.attach_transition(ref, **fields, bootstrap_mask=empty)
+    empty[:] = True
+    assert store.resolve_frame(ref).bootstrap_mask.tolist() == [False, False]

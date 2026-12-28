@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 import math
 import threading
+from uuid import uuid4
 from typing import ClassVar, Literal
 
 import numpy as np
@@ -185,7 +186,7 @@ class FrameStore:
     continuation cannot overwrite a terminal observation link.
     """
 
-    VERSION: ClassVar[int] = 1
+    VERSION: ClassVar[int] = 2
 
     def __init__(self, spec: FrameStoreSpec):
         if not isinstance(spec, FrameStoreSpec):
@@ -198,6 +199,9 @@ class FrameStore:
         self._frames = np.zeros((cap, h, w), dtype=np.uint8)
         self._occupied = np.zeros(cap, dtype=bool)
         self._generation = np.zeros(cap, dtype=np.int64)
+        # Checkpoints retain individual writes. Forked continuations can reuse all counters.
+        self._write_id = np.zeros((cap, 16), dtype=np.uint8)
+        self._decision_id = np.full(cap, -1, dtype=np.int64)
         self._frame_id = np.full(cap, -1, dtype=np.int64)
 
         self._actor_id = np.full(cap, -1, dtype=np.int32)
@@ -363,6 +367,7 @@ class FrameStore:
             self._occupied[slot]
             and self._generation[slot] == ref.generation
             and self._frame_id[slot] == ref.frame_id
+            and self._write_id[slot].tobytes() == ref.write_id
             and self._episode_id[slot] == ref.episode_id
             and self._segment_id[slot] == ref.segment_id
         )
@@ -378,6 +383,7 @@ class FrameStore:
             if not 0 <= slot < self._spec.capacity_frames or not self._occupied[slot]:
                 return None
             return FrameRef(
+                write_id=self._write_id[slot].tobytes(),
                 slot=int(slot),
                 generation=int(self._generation[slot]),
                 frame_id=int(self._frame_id[slot]),
@@ -465,6 +471,7 @@ class FrameStore:
         self._terminal_next_gen[slot] = -1
         self._terminal_next_frame_id[slot] = -1
         self._has_transition[slot] = False
+        self._decision_id[slot] = -1
         self._action[slot] = 0
         self._reward[slot] = 0.0
         self._terminated[slot] = False
@@ -527,11 +534,10 @@ class FrameStore:
             raise ValueError("behavior source must be a nonempty string or None")
 
         if self._spec.bootstrap_heads is not None:
-            if bootstrap_mask is not None:
-                if (not isinstance(bootstrap_mask, np.ndarray)
-                        or bootstrap_mask.dtype != np.bool_
-                        or bootstrap_mask.shape != (self._spec.bootstrap_heads,)):
-                    raise ValueError(f"bootstrap_mask must be bool [{self._spec.bootstrap_heads}]")
+            if (not isinstance(bootstrap_mask, np.ndarray)
+                    or bootstrap_mask.dtype != np.bool_
+                    or bootstrap_mask.shape != (self._spec.bootstrap_heads,)):
+                raise ValueError(f"bootstrap_mask must be explicit bool [{self._spec.bootstrap_heads}]")
         elif bootstrap_mask is not None:
             raise ValueError("bootstrap_mask supplied when FrameStoreSpec.bootstrap_heads is None")
 
@@ -623,6 +629,7 @@ class FrameStore:
                     if prev_ref.segment_id == segment_id and self._segment_end[prev_ref.slot]:
                         raise ValueError("cannot link a non-terminal frame in the same segment after segment_end")
 
+            write_id = uuid4().bytes
             notice: EvictionNotice | None = None
             if self._occupied[target]:
                 notice = EvictionNotice(
@@ -651,6 +658,7 @@ class FrameStore:
             new_frame_id = self._next_frame_id_seq
             self._next_frame_id_seq += 1
             self._frames[target] = frame
+            self._write_id[target] = np.frombuffer(write_id, dtype=np.uint8)
             self._frame_id[target] = new_frame_id
             self._actor_id[target] = actor_id
             self._episode_id[target] = episode_id
@@ -678,6 +686,7 @@ class FrameStore:
             self._write_cursor = (target + 1) % self._spec.capacity_frames
             self._total_inserted += 1
             ref = FrameRef(
+                write_id=write_id,
                 slot=int(target),
                 generation=new_gen,
                 frame_id=int(new_frame_id),
@@ -706,6 +715,8 @@ class FrameStore:
     ) -> bool:
         """Attach write-once transition metadata to an open frontier frame slot.
 
+        Configured heads require explicit membership. An all-false mask
+        excludes this transition from every head and remains valid.
         Returns True if a recurrent pre_state snapshot was stored on this slot.
         """
         if not isinstance(ref, FrameRef):
@@ -780,6 +791,7 @@ class FrameStore:
                 self._state_pool_index[slot] = pool_idx
                 self._has_state[slot] = True
                 self._state_policy_version[slot] = state_ver_val
+            self._decision_id[slot] = self._total_transitions
             self._has_transition[slot] = True
             self._total_transitions += 1
             return stored_state
@@ -866,11 +878,11 @@ class FrameStore:
             fids = self._frame_id[occ]
             trans = occ & self._has_transition
             decisions = int(trans.sum())
-            episodes = int(np.unique(self._episode_id[occ]).size)
+            pairs = np.column_stack((self._actor_id[occ], self._episode_id[occ]))
+            episodes = int(np.unique(pairs, axis=0).shape[0])
             if decisions:
-                # Use monotonic global frame_id across actors rather than mixing per-actor step_ids.
-                trans_fids = self._frame_id[trans]
-                decision_span = int(trans_fids.max() - trans_fids.min() + 1)
+                ids = self._decision_id[trans]
+                decision_span = int(ids.max() - ids.min() + 1)
             else:
                 decision_span = 0
             return {
@@ -887,7 +899,7 @@ class FrameStore:
         with self._lock:
             frame_bytes = _backing_nbytes([self._frames])
             metadata_arrays: list[object] = [
-                self._occupied, self._generation, self._frame_id,
+                self._occupied, self._generation, self._frame_id, self._write_id, self._decision_id,
                 self._actor_id, self._episode_id, self._segment_id, self._step_id,
                 self._observation_reset, self._is_terminal_frame,
                 self._prev_slot, self._prev_gen, self._prev_frame_id,
@@ -927,6 +939,8 @@ class FrameStore:
         with self._lock:
             payload = {
                 "frames": self._frames.copy(),
+                "decision_id": self._decision_id.copy(),
+                "write_id": self._write_id.copy(),
                 "occupied": self._occupied.copy(),
                 "generation": self._generation.copy(),
                 "frame_id": self._frame_id.copy(),
@@ -1006,6 +1020,8 @@ class FrameStore:
         h, w = self._spec.frame_shape
         required_arrays = {
             "frames": ((cap, h, w), np.uint8),
+            "write_id": ((cap, 16), np.uint8),
+            "decision_id": ((cap,), np.int64),
             "occupied": ((cap,), np.bool_),
             "generation": ((cap,), np.int64),
             "frame_id": ((cap,), np.int64),
@@ -1106,6 +1122,13 @@ class FrameStore:
                 raise ValueError(f"{link_key} out of range")
 
         trans_occ = occ & data["has_transition"]
+        writes = data["write_id"][occ]
+        if not writes.any(axis=1).all() or np.unique(writes.view("V16")).size != occ_count:
+            raise ValueError("invalid frame write identities")
+        ids = data["decision_id"][trans_occ]
+        if ((ids < 0).any() or (ids >= total_trans).any() or np.unique(ids).size != ids.size
+                or (data["decision_id"][~trans_occ] != -1).any()):
+            raise ValueError("invalid decision identities")
         if trans_occ.any():
             acts = data["action"][trans_occ]
             if ((acts < 0) | (acts >= self._spec.actions)).any():

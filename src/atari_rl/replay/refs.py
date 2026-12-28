@@ -28,8 +28,11 @@ class FrameRef:
     frame_id: int
     episode_id: int
     segment_id: int
+    write_id: bytes
 
     def __post_init__(self) -> None:
+        if type(self.write_id) is not bytes or len(self.write_id) != 16:
+            raise ValueError("expected a 16-byte frame write identity")
         for name in ("slot", "generation", "frame_id", "episode_id", "segment_id"):
             _require_nonneg_int(name, getattr(self, name))
 
