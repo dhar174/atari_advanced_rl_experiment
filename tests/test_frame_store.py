@@ -131,9 +131,11 @@ def test_unique_frame_storage_and_write_once_transition() -> None:
 
     # Attaching a transition twice or on a terminal-only slot must fail.
     with pytest.raises(ValueError, match="already attached"):
-        store.attach_transition(refs[0], action=0, reward=0.0, boundary=_open_boundary())
+        store.attach_transition(refs[0], action=0, reward=0.0, boundary=_open_boundary(),
+                                bootstrap_mask=np.ones(2, dtype=bool))
     with pytest.raises(ValueError, match="terminal-only"):
-        store.attach_transition(refs[3], action=0, reward=0.0, boundary=_open_boundary())
+        store.attach_transition(refs[3], action=0, reward=0.0, boundary=_open_boundary(),
+                                bootstrap_mask=np.ones(2, dtype=bool))
     # Linking a frame after a terminal-only frame must fail.
     with pytest.raises(ValueError, match="terminal-only"):
         store.append_frame(
@@ -485,3 +487,28 @@ def test_actor_scoped_history_counts_decisions_without_terminal_pixels():
                        step_id=1, prev_ref=ref, is_terminal_frame=True)
     span = s.history_span()
     assert (span["retained_episodes"], span["retained_decision_span"]) == (2, 2)
+
+
+def test_direct_bootstrap_membership_is_explicit_before_any_write():
+    store = FrameStore(FrameStoreSpec(
+        capacity_frames=3, frame_shape=(2, 2), actions=2, bootstrap_heads=2,
+        cell="GRU", hidden=2, state_pool_capacity=1,
+    ))
+    ref, _ = store.append_frame(_frame(1, (2, 2)), actor_id=0, episode_id=0,
+                                segment_id=0, step_id=0, observation_reset=True)
+    fields = dict(action=0, reward=1., boundary=_open_boundary(), behavior_source="greedy",
+                  pre_state=torch.ones((1, 1, 2)))
+    before = store.state_dict()["state"]
+    with pytest.raises(ValueError, match="bootstrap_mask"):
+        store.attach_transition(ref, **fields)
+    for key, value in store.state_dict()["state"].items():
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(value, before[key])
+        else:
+            np.testing.assert_equal(value, before[key])
+
+    # Explicit exclusion is a valid membership choice for a transition.
+    empty = np.zeros(2, dtype=bool)
+    assert store.attach_transition(ref, **fields, bootstrap_mask=empty)
+    empty[:] = True
+    assert store.resolve_frame(ref).bootstrap_mask.tolist() == [False, False]

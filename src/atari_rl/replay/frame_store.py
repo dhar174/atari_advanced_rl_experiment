@@ -534,11 +534,10 @@ class FrameStore:
             raise ValueError("behavior source must be a nonempty string or None")
 
         if self._spec.bootstrap_heads is not None:
-            if bootstrap_mask is not None:
-                if (not isinstance(bootstrap_mask, np.ndarray)
-                        or bootstrap_mask.dtype != np.bool_
-                        or bootstrap_mask.shape != (self._spec.bootstrap_heads,)):
-                    raise ValueError(f"bootstrap_mask must be bool [{self._spec.bootstrap_heads}]")
+            if (not isinstance(bootstrap_mask, np.ndarray)
+                    or bootstrap_mask.dtype != np.bool_
+                    or bootstrap_mask.shape != (self._spec.bootstrap_heads,)):
+                raise ValueError(f"bootstrap_mask must be explicit bool [{self._spec.bootstrap_heads}]")
         elif bootstrap_mask is not None:
             raise ValueError("bootstrap_mask supplied when FrameStoreSpec.bootstrap_heads is None")
 
@@ -716,6 +715,8 @@ class FrameStore:
     ) -> bool:
         """Attach write-once transition metadata to an open frontier frame slot.
 
+        Configured heads require explicit membership. An all-false mask
+        excludes this transition from every head and remains valid.
         Returns True if a recurrent pre_state snapshot was stored on this slot.
         """
         if not isinstance(ref, FrameRef):
