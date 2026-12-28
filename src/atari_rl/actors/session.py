@@ -53,6 +53,12 @@ class RecurrentActorSession:
     def actor_ids(self) -> tuple[int, ...]:
         return tuple(lane.actor_id for lane in self._lanes)
 
+    @property
+    def fresh_episode_ids(self) -> dict[int, int]:
+        """Expose only reset lanes that have not made a decision in this session."""
+        return {lane.actor_id: lane.episode_id for lane in self._lanes
+                if self._active is not None and lane.step_id == 0 and lane.observation_reset}
+
     def reset(self, *, seed: int | None = None) -> None:
         """Realign vector observations and fresh state after an explicit reset."""
         self._active = None

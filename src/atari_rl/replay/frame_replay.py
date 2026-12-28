@@ -48,6 +48,7 @@ class FrameReplaySpec:
     allow_open_tail: bool = False
     max_inflight_batches: int = 2
     default_batch_size: int = 1
+    max_batch_size: int = 64
     pin_memory: bool = False
     max_resample_retries: int = 8
 
@@ -70,6 +71,8 @@ class FrameReplaySpec:
             raise ValueError("max_inflight_batches must be a positive integer")
         if type(self.default_batch_size) is not int or self.default_batch_size < 1:
             raise ValueError("default_batch_size must be a positive integer")
+        if type(self.max_batch_size) is not int or self.max_batch_size < self.default_batch_size:
+            raise ValueError("max_batch_size must cover default_batch_size")
         if type(self.pin_memory) is not bool:
             raise ValueError("pin_memory must be boolean")
         if type(self.max_resample_retries) is not int or self.max_resample_retries < 0:
@@ -135,6 +138,7 @@ class FrameReplayStore:
         self._staging_pool = StagingPool(
             batch_shape=(spec.default_batch_size, t_obs, spec.stack_size, h, w),
             max_inflight_batches=spec.max_inflight_batches,
+            max_batch_size=spec.max_batch_size,
             pin_memory=spec.pin_memory,
         )
         self._materializer = SequenceMaterializer(
@@ -614,12 +618,27 @@ class FrameReplayStore:
         if len(s._source_vocab) + len(sources) > np.iinfo(np.int16).max:
             raise ValueError("behavior source vocabulary exceeded int16 limit")
 
+    def validate_actor_session(self, actor_ids: Sequence[int], fresh_episodes: Mapping[int, int]) -> None:
+        """Require a fresh reset above each reused actor's episode high-water mark."""
+        with self._store.lock:
+            for actor_id in actor_ids:
+                previous = self._lanes.get(actor_id)
+                if previous is None:
+                    continue
+                episode = fresh_episodes.get(actor_id)
+                if (episode is None or previous.last_episode_id is None
+                        or episode <= previous.last_episode_id):
+                    raise ValueError(
+                        f"actor_ids already present in replay require a reset into a newer episode ({actor_id})"
+                    )
+
     def append_tick(
         self,
         records: Sequence[ActorStep],
         *,
         bootstrap_masks: np.ndarray | None = None,
         verify_stack_parity: bool = False,
+        new_session: bool = False,
     ) -> int:
         """Validate the entire vector tick before committing under store.lock.
 
@@ -630,6 +649,8 @@ class FrameReplayStore:
         steps = tuple(records)
         if not steps:
             return 0
+        if self._spec.bootstrap_heads is not None and bootstrap_masks is None:
+            raise ValueError("configured bootstrap heads require explicit bootstrap_masks")
         if bootstrap_masks is not None:
             if self._spec.bootstrap_heads is None:
                 raise ValueError("bootstrap_masks supplied when FrameReplaySpec.bootstrap_heads is None")
@@ -640,6 +661,13 @@ class FrameReplayStore:
         published = 0
         with self._store.lock:
             staged_lanes = dict(self._lanes)
+            if new_session:
+                if any(s.step_id != 0 or not s.observation_reset for s in steps):
+                    raise ValueError("new sessions require a reset at decision zero")
+                starts = {s.actor_id: s.episode_id for s in steps}
+                self.validate_actor_session(tuple(starts), starts)
+                for actor_id in starts:
+                    staged_lanes.pop(actor_id, None)
             seen_actors: set[int] = set()
             prepared_steps = []
             for idx, step in enumerate(steps):
@@ -655,6 +683,9 @@ class FrameReplayStore:
                         verify_stack_parity=verify_stack_parity,
                     )
                 )
+                if new_session and step.actor_id in self._lanes:
+                    # Close any saved short tail without linking it to the fresh episode.
+                    prepared_steps[-1]["flush_prior_frontier"] = self._lanes[step.actor_id].open_frontier_ref
             self._preflight_writes_unlocked(prepared_steps)
             for prepared in prepared_steps:
                 published += self._commit_prepared_step_unlocked(prepared)
@@ -686,6 +717,14 @@ class FrameReplayStore:
                 raise ValueError("published sequence starts exceed real agent decisions")
             if self._index.valid_start_count > counters.collected_sequences:
                 raise ValueError("valid sequence starts exceed published starts")
+
+    def memory_report(self):
+        from .accounting import build_memory_report
+        return build_memory_report(self)
+
+    def storage_report(self) -> dict:
+        from .accounting import build_storage_report
+        return build_storage_report(self)
 
     def state_dict(self) -> dict:
         with self._store.lock:
@@ -800,7 +839,16 @@ class FrameReplayStore:
             try:
                 self._store.load_state_dict(state["store"])
                 self._index.load_state_dict(state["index"])
+                s = self._store
+                retained = np.unique(s._actor_id[s._occupied])
+                if any(int(actor_id) not in lanes for actor_id in retained):
+                    raise ValueError("missing lane for retained actor")
                 for actor_id, cursor in lanes.items():
+                    decision = cursor.last_decision_ref
+                    if (decision is None or cursor.last_step_id is None
+                            or decision.episode_id != cursor.last_episode_id
+                            or decision.segment_id != cursor.last_segment_id):
+                        raise ValueError("lane namespace disagrees with last decision")
                     for ref in (cursor.open_frontier_ref, cursor.last_decision_ref):
                         if ref is None:
                             continue
@@ -813,7 +861,10 @@ class FrameReplayStore:
                         slot = cursor.open_frontier_ref.slot
                         if (int(self._store._actor_id[slot]) != actor_id
                                 or self._store._is_terminal_frame[slot]
-                                or self._store._has_transition[slot]):
+                                or self._store._has_transition[slot]
+                                or int(s._episode_id[slot]) != cursor.last_episode_id
+                                or int(s._segment_id[slot]) != cursor.last_segment_id
+                                or int(s._step_id[slot]) != cursor.last_step_id + 1):
                             raise ValueError(f"inconsistent open_frontier_ref for actor {actor_id}")
                         if int(self._index._segment_step[slot]) != cursor.segment_step:
                             raise ValueError(f"lane segment_step disagrees with index for actor {actor_id}")
@@ -848,6 +899,8 @@ class FrameUniformSampler:
     ) -> FrameReplayBatch:
         if type(size) is not int or size < 1:
             raise ValueError("sample size must be a positive integer")
+        if size > replay.spec.max_batch_size:
+            raise ValueError("sample exceeds max_batch_size")
         retries = replay.spec.max_resample_retries
         last_error: Exception | None = None
         generator_state = self._generator.clone_state()

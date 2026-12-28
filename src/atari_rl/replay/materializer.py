@@ -36,6 +36,7 @@ class StagingPool:
         *,
         batch_shape: tuple[int, int, int, int, int],
         max_inflight_batches: int = 2,
+        max_batch_size: int | None = None,
         pin_memory: bool = False,
     ):
         if (type(batch_shape) is not tuple or len(batch_shape) != 5
@@ -48,6 +49,9 @@ class StagingPool:
 
         self._lock = threading.Lock()
         self._shape = batch_shape
+        self._max_batch_size = batch_shape[0] if max_batch_size is None else max_batch_size
+        if type(self._max_batch_size) is not int or self._max_batch_size < batch_shape[0]:
+            raise ValueError("max_batch_size must cover batch_shape")
         self._max_inflight = max_inflight_batches
         self._pin_requested = pin_memory
         self._pin_active = pin_memory and torch.cuda.is_available()
@@ -59,6 +63,10 @@ class StagingPool:
     @property
     def max_inflight_batches(self) -> int:
         return self._max_inflight
+
+    @property
+    def max_batch_size(self) -> int:
+        return self._max_batch_size
 
     @property
     def inflight_count(self) -> int:
@@ -92,6 +100,8 @@ class StagingPool:
         if (type(target) is not tuple or len(target) != 5
                 or any(type(d) is not int or d < 1 for d in target)):
             raise ValueError("staging shape must be (B, T_obs, C, H, W)")
+        if target[0] > self._max_batch_size or target[1:] != self._shape[1:]:
+            raise ValueError("shape exceeds max_batch_size or differs from staging layout")
         with self._lock:
             if len(self._inflight_ids) >= self._max_inflight:
                 raise RuntimeError(
@@ -388,16 +398,47 @@ class SequenceMaterializer:
         staging buffer, and every touched ``(slot, generation, frame_id)`` plus
         ``store.epoch`` are revalidated before return.
         """
+        pool = self._staging_pool
+        limit = pool.max_batch_size if pool is not None else self._store.capacity_frames
+        if not 1 <= len(start_refs) <= limit:
+            raise ValueError("expected nonempty starts within max_batch_size")
         refs = tuple(start_refs)
         b = len(refs)
-        if b < 1:
-            raise ValueError("expected at least one SequenceStartRef")
+        if not 1 <= b <= limit:
+            raise ValueError("invalid number of starts for max_batch_size")
+        for values in (sampling_probabilities, importance_weights):
+            if values is not None and len(values) != b:
+                raise ValueError("sampling metadata must have shape [B]")
+        shape = (b, self._index.window.transitions + 1, self._index.stack_size, *self._store.spec.frame_shape)
+        leased = pool is not None and staging_buffer is None
+        buf = staging_buffer
+        if buf is None:
+            buf = pool.acquire(shape) if pool is not None else torch.empty(shape, dtype=torch.uint8, device="cpu")
+        elif tuple(buf.shape) != shape or buf.dtype != torch.uint8 or buf.device.type != "cpu":
+            raise ValueError(f"staging_buffer must be CPU uint8 with shape {shape}")
+
+        # Reserve the lease before allocating metadata and scratch space.
+        transfer = False
+        try:
+            batch = self._assemble(refs, sampling_probabilities, importance_weights, buf,
+                                   clone=leased and own_observations)
+            transfer = not own_observations
+            return batch
+        finally:
+            if leased and not transfer:
+                assert pool is not None
+                pool.release(buf)
+
+    def _assemble(
+        self, refs: tuple[SequenceStartRef, ...], sampling_probabilities: Sequence[float] | None,
+        importance_weights: Sequence[float] | None, buf: Tensor, *, clone: bool,
+    ) -> FrameReplayBatch:
+        b = len(refs)
         s = self._store
         w = self._index.window
         t = w.transitions
         t_obs = t + 1
         c = self._index.stack_size
-        h, width = s.spec.frame_shape
         heads = s.spec.bootstrap_heads
 
         probs_np = (
@@ -415,8 +456,8 @@ class SequenceMaterializer:
         if not np.isfinite(weights_np).all() or (weights_np <= 0).any():
             raise ValueError("importance_weights must be finite and positive")
 
-        stack_slots = np.zeros((b, t_obs, c), dtype=np.int32)
-        pad_mask = np.zeros((b, t_obs, c), dtype=bool)
+        stack_slots = np.zeros((b, t_obs, c), dtype=np.intp)
+        pad_mask = np.ones((b, t_obs, c), dtype=bool)
 
         actions = np.zeros((b, t), dtype=np.int64)
         rewards = np.zeros((b, t), dtype=np.float32)
@@ -536,82 +577,56 @@ class SequenceMaterializer:
                     else:
                         raise StaleReferenceError(f"mid-segment start slot {first_slot} missing pre_state")
 
-        # Step 2: gather pixel stacks outside the lock into a bounded staging buffer.
-        target_shape = (b, t_obs, c, h, width)
-        leased = False
-        buf = staging_buffer
-        if buf is None:
-            if self._staging_pool is not None:
-                buf = self._staging_pool.acquire(target_shape)
-                leased = True
-            else:
-                buf = torch.empty(target_shape, dtype=torch.uint8, device="cpu")
-        elif tuple(buf.shape) != target_shape or buf.dtype != torch.uint8 or buf.device.type != "cpu":
-            raise ValueError(f"staging_buffer must be CPU uint8 with shape {target_shape}")
+        # Gather outside the lock and revalidate all touched frames.
+        obs_np = buf.numpy()
+        # Slots come from validated live links. Write directly into staging
+        # without constructing a second batch of advanced-indexed pixels.
+        np.take(s._frames, stack_slots, axis=0, out=obs_np, mode="clip")
+        obs_np[pad_mask] = 0
 
-        try:
-            obs_np = buf.numpy()
-            obs_np.fill(0)
-            valid_coords = np.nonzero(obs_valid)
-            gathered_slots = stack_slots[valid_coords]
-            gathered = s._frames[gathered_slots]
-            if pad_mask[valid_coords].any():
-                gathered = gathered.copy()
-                gathered[pad_mask[valid_coords]] = 0
-            obs_np[valid_coords] = gathered
+        # Step 3: deterministic race-injection hook for tests.
+        if self._before_revalidate is not None:
+            self._before_revalidate()
 
-            # Step 3: deterministic race-injection hook for tests.
-            if self._before_revalidate is not None:
-                self._before_revalidate()
+        # Step 4: revalidate store epoch and every touched slot generation before publishing.
+        with s.lock:
+            if s._epoch != snapshot_epoch:
+                raise OverwriteRaceError("frame store restored concurrently during materialization")
+            for slot, (expected_gen, expected_fid) in touched.items():
+                if not s._check_alive_tuple_unlocked(slot, expected_gen, expected_fid):
+                    raise OverwriteRaceError(
+                        f"concurrent overwrite detected at slot {slot} "
+                        f"(expected gen={expected_gen}, fid={expected_fid})"
+                    )
 
-            # Step 4: revalidate store epoch and every touched slot generation before publishing.
-            with s.lock:
-                if s._epoch != snapshot_epoch:
-                    raise OverwriteRaceError("frame store restored concurrently during materialization")
-                for slot, (expected_gen, expected_fid) in touched.items():
-                    if not s._check_alive_tuple_unlocked(slot, expected_gen, expected_fid):
-                        raise OverwriteRaceError(
-                            f"concurrent overwrite detected at slot {slot} "
-                            f"(expected gen={expected_gen}, fid={expected_fid})"
-                        )
-
-            observations = buf.clone() if (leased and own_observations) else buf
-            merged_state = merge_lanes(pre_states) if pre_states else None
-            batch = FrameReplayBatch(
-                window=w,
-                sequences=tuple(sequences),
-                start_refs=refs,
-                pre_state=merged_state,
-                pre_state_policy_versions=torch.from_numpy(state_versions),
-                behavior_noise_refs=torch.from_numpy(behavior_noise_refs),
-                bootstrap_mask=torch.from_numpy(bmask) if bmask is not None else None,
-                sample_ids=torch.from_numpy(sample_ids),
-                sampling_probabilities=torch.from_numpy(probs_np),
-                importance_weights=torch.from_numpy(weights_np),
-                observations=observations,
-                actions=torch.from_numpy(actions),
-                rewards=torch.from_numpy(rewards),
-                observation_valid=torch.from_numpy(obs_valid),
-                reset=torch.from_numpy(reset),
-                burn_in=torch.from_numpy(burn_in),
-                lookahead_valid=torch.from_numpy(lookahead_valid),
-                transition_valid=torch.from_numpy(trans_valid),
-                learning_mask=torch.from_numpy(learning_mask),
-                terminated=torch.from_numpy(terminated),
-                truncated=torch.from_numpy(truncated),
-                life_lost=torch.from_numpy(life_lost),
-                segment_end=torch.from_numpy(segment_end),
-                autoreset=torch.from_numpy(autoreset),
-                episode_reset=torch.from_numpy(episode_reset),
-            )
-            batch.validate()
-        except BaseException:
-            if leased:
-                assert self._staging_pool is not None
-                self._staging_pool.release(buf)
-            raise
-        else:
-            if leased and own_observations:
-                assert self._staging_pool is not None
-                self._staging_pool.release(buf)
+        observations = buf.clone() if clone else buf
+        merged_state = merge_lanes(pre_states) if pre_states else None
+        batch = FrameReplayBatch(
+            window=w,
+            sequences=tuple(sequences),
+            start_refs=refs,
+            pre_state=merged_state,
+            pre_state_policy_versions=torch.from_numpy(state_versions),
+            behavior_noise_refs=torch.from_numpy(behavior_noise_refs),
+            bootstrap_mask=torch.from_numpy(bmask) if bmask is not None else None,
+            sample_ids=torch.from_numpy(sample_ids),
+            sampling_probabilities=torch.from_numpy(probs_np),
+            importance_weights=torch.from_numpy(weights_np),
+            observations=observations,
+            actions=torch.from_numpy(actions),
+            rewards=torch.from_numpy(rewards),
+            observation_valid=torch.from_numpy(obs_valid),
+            reset=torch.from_numpy(reset),
+            burn_in=torch.from_numpy(burn_in),
+            lookahead_valid=torch.from_numpy(lookahead_valid),
+            transition_valid=torch.from_numpy(trans_valid),
+            learning_mask=torch.from_numpy(learning_mask),
+            terminated=torch.from_numpy(terminated),
+            truncated=torch.from_numpy(truncated),
+            life_lost=torch.from_numpy(life_lost),
+            segment_end=torch.from_numpy(segment_end),
+            autoreset=torch.from_numpy(autoreset),
+            episode_reset=torch.from_numpy(episode_reset),
+        )
+        batch.validate()
         return batch
