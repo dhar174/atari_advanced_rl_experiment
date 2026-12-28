@@ -277,7 +277,7 @@ def test_exact_capacity_accounting_reference_math_and_resources_integration() ->
     long_rep = long_replay.memory_report()
     assert short_rep.valid_sequence_starts > long_rep.valid_sequence_starts > 0
     assert short_rep.raw_frame_bytes == long_rep.raw_frame_bytes == 64 * 8 * 8
-    assert short_rep.transition_metadata_bytes == 64 * 151  # 127 original bytes + 16 write identity + 8 decision ID
+    assert short_rep.transition_metadata_bytes == 64 * 167  # 127 original bytes + 32 write identities + 8 decision ID
     assert short_rep.index_bytes == 64 * 40  # 2 int32 + 4 int64
     assert short_rep.bootstrap_behavior_metadata_bytes == 64 * 22  # int16 + int32 + 2 int64
     assert short_rep.recurrent_state_bytes == 64 * 13 + 64 * 1 * 4 * 4 * 2  # meta + LSTM (h, c) fp32
