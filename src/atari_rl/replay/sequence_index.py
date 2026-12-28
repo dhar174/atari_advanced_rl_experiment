@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from enum import Enum
+from hashlib import blake2b
 from typing import ClassVar, Literal, Protocol
 
 import numpy as np
@@ -45,12 +46,14 @@ class SequenceWindowPlan:
     observation_count: int
     has_terminal_obs: bool
     has_open_tail_obs: bool
+    window_id: bytes
 
     def to_ref(self) -> SequenceStartRef:
         return SequenceStartRef(
             start_ref=self.start_ref,
             first_obs_ref=self.first_obs_ref,
             sequence_id=self.sequence_id,
+            window_id=self.window_id,
             context=self.context,
             transition_count=self.transition_count,
             observation_count=self.observation_count,
@@ -229,6 +232,7 @@ class SequenceIndex:
             if plan is None or self._pos_in_valid[slot] < 0:
                 raise StaleReferenceError(f"start slot {slot} is no longer valid ({self._reasons[slot].value})")
             if (plan.sequence_id != ref.sequence_id
+                    or plan.window_id != ref.window_id
                     or plan.start_ref != ref.start_ref
                     or plan.first_obs_ref != ref.first_obs_ref
                     or plan.context != ref.context
@@ -320,6 +324,10 @@ class SequenceIndex:
         b = self._window.burn_in
         cur = slot
         context = 0
+        # Include each decision write, even when the first observation
+        # predates a rollback. An observation-only endpoint contributes its
+        # frame identity, so attaching a later decision leaves this window valid.
+        identity = blake2b(digest_size=16)
         while context < b:
             if s._observation_reset[cur]:
                 break
@@ -335,6 +343,7 @@ class SequenceIndex:
             if int(s._step_id[prev]) + 1 != int(s._step_id[cur]):
                 return InvalidReason.BROKEN_CHAIN, None
             cur = prev
+            identity.update(s._transition_write_id[prev])
             context += 1
 
         first_obs = cur
@@ -357,6 +366,7 @@ class SequenceIndex:
         ended_segment = bool(s._segment_end[fwd_cur])
 
         while True:
+            identity.update(s._transition_write_id[fwd_cur])
             if ended_segment:
                 if s._terminal_obs_available[fwd_cur]:
                     term = self._terminal_if_alive_unlocked(fwd_cur)
@@ -364,6 +374,7 @@ class SequenceIndex:
                         return InvalidReason.MISSING_LOOKAHEAD, None
                     if int(s._step_id[term]) != int(s._step_id[fwd_cur]) + 1:
                         return InvalidReason.BROKEN_CHAIN, None
+                    identity.update(s._write_id[term])
                     has_terminal_obs = True
                 break
 
@@ -377,6 +388,7 @@ class SequenceIndex:
                     or int(s._step_id[nxt]) != int(s._step_id[fwd_cur]) + 1):
                 return InvalidReason.BROKEN_CHAIN, None
 
+            identity.update(s._write_id[nxt])
             if fwd_trans == max_fwd:
                 has_open_tail_obs = not s._has_transition[nxt]
                 break
@@ -416,6 +428,7 @@ class SequenceIndex:
             first_obs_ref=first_obs_ref,
             sequence_id=seq_id,
             context=context,
+            window_id=identity.digest(),
             transition_count=total_trans,
             observation_count=total_obs,
             has_terminal_obs=has_terminal_obs,
@@ -766,6 +779,7 @@ class SequenceIndex:
                     first_obs_ref=plan.first_obs_ref,
                     sequence_id=seq_id,
                     context=plan.context,
+                    window_id=plan.window_id,
                     transition_count=plan.transition_count,
                     observation_count=plan.observation_count,
                     has_terminal_obs=plan.has_terminal_obs,

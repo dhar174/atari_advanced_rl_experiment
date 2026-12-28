@@ -193,7 +193,7 @@ class FrameStore:
     continuation cannot overwrite a terminal observation link.
     """
 
-    VERSION: ClassVar[int] = 2
+    VERSION: ClassVar[int] = 3
 
     def __init__(self, spec: FrameStoreSpec):
         if not isinstance(spec, FrameStoreSpec):
@@ -208,6 +208,7 @@ class FrameStore:
         self._generation = np.zeros(cap, dtype=np.int64)
         # Checkpoints retain individual writes. Forked continuations can reuse all counters.
         self._write_id = np.zeros((cap, 16), dtype=np.uint8)
+        self._transition_write_id = np.zeros_like(self._write_id)
         self._decision_id = np.full(cap, -1, dtype=np.int64)
         self._frame_id = np.full(cap, -1, dtype=np.int64)
 
@@ -478,6 +479,7 @@ class FrameStore:
         self._terminal_next_gen[slot] = -1
         self._terminal_next_frame_id[slot] = -1
         self._has_transition[slot] = False
+        self._transition_write_id[slot].fill(0)
         self._decision_id[slot] = -1
         self._action[slot] = 0
         self._reward[slot] = 0.0
@@ -758,6 +760,8 @@ class FrameStore:
                 raise ValueError(f"transition already attached to frame {ref.frame_id}")
             self._check_source_unlocked(behavior_source)
 
+            # A saved frontier can receive different decisions after rollback.
+            transition_write = uuid4().bytes
             # Decide whether to store recurrent pre-state before mutating slot.
             stored_state = False
             pool_idx = -1
@@ -799,6 +803,7 @@ class FrameStore:
                 self._has_state[slot] = True
                 self._state_policy_version[slot] = state_ver_val
             self._decision_id[slot] = self._total_transitions
+            self._transition_write_id[slot] = np.frombuffer(transition_write, dtype=np.uint8)
             self._has_transition[slot] = True
             self._total_transitions += 1
             return stored_state
@@ -907,6 +912,7 @@ class FrameStore:
             frame_bytes = _backing_nbytes([self._frames])
             metadata_arrays: list[object] = [
                 self._occupied, self._generation, self._frame_id, self._write_id, self._decision_id,
+                self._transition_write_id,
                 self._actor_id, self._episode_id, self._segment_id, self._step_id,
                 self._observation_reset, self._is_terminal_frame,
                 self._prev_slot, self._prev_gen, self._prev_frame_id,
@@ -948,6 +954,7 @@ class FrameStore:
                 "frames": self._frames.copy(),
                 "decision_id": self._decision_id.copy(),
                 "write_id": self._write_id.copy(),
+                "transition_write_id": self._transition_write_id.copy(),
                 "occupied": self._occupied.copy(),
                 "generation": self._generation.copy(),
                 "frame_id": self._frame_id.copy(),
@@ -1007,7 +1014,7 @@ class FrameStore:
         """Validate and atomically restore FrameStore contents and generation history."""
         if (not isinstance(state, Mapping)
                 or set(state.keys()) != {"version", "state_layout", "spec", "state"}
-                or type(state["version"]) is not int or state["version"] != self.VERSION
+                or type(state["version"]) is not int or state["version"] not in (2, self.VERSION)
                 or type(state["state_layout"]) is not int or state["state_layout"] != STATE_LAYOUT_VERSION):
             raise ValueError("missing or unsupported frame store state version")
         raw_spec = state["spec"]
@@ -1065,6 +1072,8 @@ class FrameStore:
             "state_pool_index": ((cap,), np.int32),
             "state_policy_version": ((cap,), np.int64),
         }
+        if state["version"] == self.VERSION:
+            required_arrays["transition_write_id"] = ((cap, 16), np.uint8)
         scalar_keys = {
             "write_cursor", "occupied_count", "next_frame_id_seq",
             "total_inserted", "total_evicted", "total_transitions",
@@ -1132,6 +1141,19 @@ class FrameStore:
         writes = data["write_id"][occ]
         if not writes.any(axis=1).all() or np.unique(writes.view("V16")).size != occ_count:
             raise ValueError("invalid frame write identities")
+        if state["version"] == 2:
+            # Old snapshots have no transition identities. Mint them once on
+            # migration, preserving frame handles and all replay contents.
+            migrated = np.zeros_like(data["write_id"])
+            for slot in np.flatnonzero(trans_occ):
+                migrated[slot] = np.frombuffer(uuid4().bytes, dtype=np.uint8)
+            data = {**data, "transition_write_id": migrated}
+            required_arrays["transition_write_id"] = ((cap, 16), np.uint8)
+        transitions = data["transition_write_id"]
+        live = transitions[trans_occ]
+        if (transitions[~trans_occ].any() or not live.any(axis=1).all()
+                or np.unique(live.view("V16")).size != len(live)):
+            raise ValueError("invalid transition write identities")
         ids = data["decision_id"][trans_occ]
         if ((ids < 0).any() or (ids >= total_trans).any() or np.unique(ids).size != ids.size
                 or (data["decision_id"][~trans_occ] != -1).any()):

@@ -291,8 +291,8 @@ def test_storage_bytes_breakdown_matches_backing_arrays() -> None:
     assert bytes_map["bootstrap_behavior_metadata_bytes"] == 16 * (2 + 4 + 8 + 8 + 3)
     expected_state = 16 * (1 + 4 + 8) + 2 * (16 * 1 * 5 * 4)
     assert bytes_map["recurrent_state_bytes"] == expected_state
-    # 11 bools (11) + 4 int32 (16) + 12 int64 (96) + 1 float32 reward (4) + write identity (16) + decision ID (8)
-    assert bytes_map["transition_metadata_bytes"] == 16 * (11 + 16 + 96 + 4 + 16 + 8)
+    # 11 bools (11) + 4 int32 (16) + 12 int64 (96) + 1 float32 reward (4) + two write identities (32) + decision ID (8)
+    assert bytes_map["transition_metadata_bytes"] == 16 * (11 + 16 + 96 + 4 + 32 + 8)
 
 
 def test_frame_store_terminal_and_cross_segment_links_and_overflow_guards() -> None:
