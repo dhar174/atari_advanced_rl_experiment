@@ -47,8 +47,11 @@ class SequenceStartRef:
     context: int
     transition_count: int
     observation_count: int
+    window_id: bytes
 
     def __post_init__(self) -> None:
+        if type(self.window_id) is not bytes or len(self.window_id) != 16:
+            raise ValueError("expected a 16-byte window identity")
         if not isinstance(self.start_ref, FrameRef) or not isinstance(self.first_obs_ref, FrameRef):
             raise ValueError("start_ref and first_obs_ref must be FrameRef instances")
         for name in ("sequence_id", "context", "transition_count", "observation_count"):
