@@ -170,7 +170,7 @@ receives the complete batch and owns its publication semantics.
 ## Recurrent target chronology
 
 The [alignment builder](../src/atari_rl/learners/targets.py) exposes the R08
-chronology contract for bounded tests. It accepts a learner-side description
+chronology contract. It accepts a learner-side description
 of one observation timeline, with separate masks for real observations,
 reset, burn-in, and candidate bootstrap positions. Burn-in is a prefix of
 each lane's real observations. Explicit learning indices
@@ -178,11 +178,11 @@ are relative to that timeline. Models supply their own initial state and
 return all-head quantiles in `[batch,time,heads,actions,quantiles]` order.
 
 Both model streams see the same valid observations in time order. Each
-stream uses its own reset template. A window starting mid-segment needs a
-pre-state for each model at the first real observation. The caller owns
-verifying their provenance and supplying independent tensors. Burn-in and the
-target stream run without gradient tracking. The online learning stream
-retains gradients through its valid history after burn-in.
+stream uses its own reset template. The learner's R08 path reconstructs each
+sampled lane back to a replayed reset; saved actor pre-state is not used as
+either learner stream's seed. Burn-in and the target stream run without
+gradient tracking. The online learning stream retains gradients through its
+valid history after burn-in.
 
 For each learning position, the builder aligns the bootstrap outputs using
 the requested horizon. A valid candidate has a real, eligible observation
@@ -192,10 +192,50 @@ validity bit, and zero-filled outputs. The output retains both model
 timelines, online learning quantiles, and detached bootstrap quantiles.
 Termination and truncation remain available for the R09 discount rules.
 
-The chronology builder shares its observation traversal with the native replay
-readout. Paired online and target update wiring remains under R08. Model mode
-and noise configuration belong to the caller. R09 supplies the learning
-objective.
+To opt in, construct `RecurrentLearner` with a native `RecurrentReplayStore`,
+`RecurrentUniformSampler`, and a `chronology_objective(prepared, alignment)`
+callback. Supply either this callback or the legacy `targets` and `loss` pair.
+The callback returns a scalar diagnostic loss; the existing update lifecycle
+validates it and applies the optimizer step. The learner sets online train and
+target evaluation modes for the update and restores the previous modes.
+Exploration and noise policy remain caller-owned. The callback is a runtime
+dependency: a restore factory must supply the same opt-in and objective. Replay,
+sampler, and checkpoint versions are unchanged; Python callbacks are not saved.
+When autocast is active for the observation device, the paired alignment uses
+the same dtype with the autocast weight cache disabled for that traversal.
+This prevents a no-gradient burn-in cast from being reused for learning; the
+caller's autocast and cache settings are restored before the objective runs.
+
+`chronology_readiness()` reports the number of eligible rows, required batch
+size, and exclusions such as `missing_reset_anchor` or `decision_gap`. A
+scheduled `can_update()` is false when there are too few eligible rows, and a
+direct `sample_batch()` reports that it is waiting. Conflicting overlapping
+observations or boundary claims raise a validation error with their lane and
+decision identity. Overlaps compare real observation values, reset claims,
+transition boundary flags, and successor availability. Window-relative masks,
+actor pre-state, and behavior provenance are not used to establish continuity.
+Waiting and failed preparation leave the sampler generator, sample counters,
+and schedule intact.
+The sampler draws uniformly without replacement among eligible FIFO positions.
+It commits the private generator only after the owned raw batch and chronology
+have been validated. An already prepared draw stays usable if subsequent FIFO
+eviction removes its anchor; live eligibility is checked at draw time.
+
+The returned `PreparedRecurrentBatch` retains its `raw` replay batch and an
+owned `chronology`. `extension` shifts raw time slots into the prepared
+timeline, and `prefix_lengths` records the reconstructed observations per
+lane. Original learning, burn-in, and sampled-transition counters continue to
+describe the raw batch. For each active learning time `t`,
+`bootstrap_candidates` records the arithmetic candidate `t + window.horizon`;
+the alignment reports `bootstrap_indices == -1` and `bootstrap_valid == False`
+when that candidate is unavailable or crosses a reset. Only valid indices are
+gathered. Raw actions, rewards, termination, and truncation remain available
+to the later target policy.
+
+These reduced-model diagnostics exercise the R08 chronology contract for Gate 1.
+R09 owns Bellman action selection, discounts, n-step returns, and quantile loss;
+R10 owns target synchronization. Full P1 acceptance still needs those later
+contracts and their integration evidence.
 
 ## Diagnostic choices and limitations
 
@@ -271,9 +311,8 @@ independently. Final readout uses the same forward pass as the sequence outputs.
 and carries forward endpoint availability and boundary flags. Bellman
 bootstrap decisions belong to the target policy.
 
-A mid-segment window needs an explicit pre-state for its first valid
-observation. The saved actor pre-state is suitable for the frozen-online
-parity check. Paired learner unroll still needs an independent state for each
-model, or a reset-anchored prefix. The CPU parity tests freeze model behavior
-and compare per-observation state and output through actor collection, window
-assembly, FIFO sampling, and replay readout.
+A standalone mid-segment readout needs an explicit pre-state for its first
+valid observation. The saved actor pre-state is suitable for the frozen-online
+parity check; the paired learner uses reset-anchored replay instead. The CPU
+parity tests freeze model behavior and compare per-observation state and output
+through actor collection, window assembly, FIFO sampling, and replay readout.
